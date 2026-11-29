@@ -1,7 +1,11 @@
 # mailsort
 
-Tri automatique des e-mails Gmail par Jev. La spécification complète est dans
-[`Tri automatique des e-mails par jev.md`](Tri%20automatique%20des%20e-mails%20par%20jev.md).
+Tri automatique des e-mails Gmail par Jev. Les spécifications sont dans [`documentation/`](documentation) :
+
+- [Tri automatique des e-mails par jev](documentation/Tri%20automatique%20des%20e-mails%20par%20jev.md) : la v1, en production ;
+- [Spec v2.1 — corrections et gestion des erreurs](documentation/Spec%20v2.1%20%E2%80%94%20corrections%20et%20gestion%20des%20erreurs.md) ;
+- [Spec v2 — tri qui apprend de mes corrections](documentation/Spec%20v2%20%E2%80%94%20tri%20qui%20apprend%20de%20mes%20corrections.md) ;
+- [Spec — Surveillance du VPS](documentation/Spec%20%E2%80%94%20Surveillance%20du%20VPS.md) : le système commun de surveillance, développé dans un autre dépôt.
 
 ## Développement
 
