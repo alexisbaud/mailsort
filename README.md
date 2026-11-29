@@ -1,7 +1,11 @@
 # mailsort
 
-Tri automatique des e-mails Gmail par Jev. La spécification complète est dans
-[`Tri automatique des e-mails par jev.md`](Tri%20automatique%20des%20e-mails%20par%20jev.md).
+Tri automatique des e-mails Gmail par Jev. Les spécifications sont dans [`documentation/`](documentation) :
+
+- [Tri automatique des e-mails par jev](documentation/Tri%20automatique%20des%20e-mails%20par%20jev.md) : la v1, en production ;
+- [Spec v2.1 — corrections et gestion des erreurs](documentation/Spec%20v2.1%20%E2%80%94%20corrections%20et%20gestion%20des%20erreurs.md) ;
+- [Spec v2 — tri qui apprend de mes corrections](documentation/Spec%20v2%20%E2%80%94%20tri%20qui%20apprend%20de%20mes%20corrections.md) ;
+- [Spec — Surveillance du VPS](documentation/Spec%20%E2%80%94%20Surveillance%20du%20VPS.md) : le système commun de surveillance, développé dans un autre dépôt.
 
 ## Développement
 
@@ -116,5 +120,44 @@ docker run --rm mailsort labels check          # vérifie labels.yaml dans l'ima
 
 Sur le VPS, l'image est lancée par `deploy/compose.yml` (copié dans `/srv/mailsort/`), avec les
 secrets dans `/srv/mailsort/.env` (modèle `deploy/.env.example`) et les données dans
-`/srv/mailsort/data/` (`token.json`, `mailsort.db`, `logs/`). Détail dans la spec, section
-« Déploiement sur le VPS ».
+`/srv/mailsort/data/` (`token.json`, `mailsort.db`, `logs/`). Détail dans la spec v1 ([`documentation/`](documentation)),
+section « Déploiement sur le VPS ».
+
+## Surveillance du VPS
+
+Sur le VPS, mailsort est surveillé par le gardien commun (`vps-monitor`, dépôt à part ; spec dans
+[`documentation/`](documentation)). mailsort ne lui parle pas directement : il écrit un petit
+fichier JSON par événement dans son **dossier de dépôt**, `/var/spool/vps-monitor/mailsort` sur
+le VPS, monté sur `/monitor` dans le conteneur (`MAILSORT_MONITOR_DIR`). Le gardien relève ces
+fichiers toutes les 30 minutes (à :10 et :40) et ne prévient sur le téléphone que des pannes :
+mailsort n'envoie ni résumé ni information.
+
+| Événement | Quand |
+| --- | --- |
+| Battement | À la fin de chaque vrai passage réussi, et seulement là (jamais pour un passage à blanc, `resort` ou une autre commande) |
+| Alerte `gmail-auth` (urgente) | Gmail refuse l'accès ; résolue au prochain passage réussi |
+| Alerte `storage` (urgente) | Base illisible ou disque plein ; résolue au prochain passage réussi |
+
+Sans `MAILSORT_MONITOR_DIR`, ou si le dossier n'existe pas (sur le Mac), rien n'est écrit. Une
+erreur d'écriture ne fait jamais échouer un passage : un passage raté se termine de toute façon
+avec un code de sortie non nul, que le gardien voit. Le dossier doit exister avant le premier
+passage (il est créé par l'installation de `vps-monitor`), sinon Docker le crée au nom de root
+et le conteneur ne peut pas y écrire.
+
+## Reconnecter Gmail (alerte `gmail-auth`)
+
+La reconnexion ouvre un navigateur, que le VPS n'a pas : elle se fait sur le Mac, puis le jeton
+est copié sur le VPS.
+
+```bash
+uv run mailsort auth                       # sur le Mac, dans ce dossier
+scp token.json vps:/tmp/token.json         # depuis le Mac
+```
+
+Puis, sur le VPS :
+
+```bash
+sudo install -o 10001 -g 10001 -m 600 /tmp/token.json /srv/mailsort/data/token.json && rm /tmp/token.json
+```
+
+Le passage suivant résout l'alerte tout seul.

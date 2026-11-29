@@ -1,8 +1,11 @@
 """Interface en ligne de commande de mailsort."""
 
+import errno
 import logging
 import os
+import sqlite3
 import sys
+import time
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
@@ -33,6 +36,7 @@ from mailsort.db import Database
 from mailsort.engine import NONE_OPTION
 from mailsort.evaluate import DEFAULT_PAIRS, Evaluation, parse_pair
 from mailsort.labelsync import PARENT_KEY, LabelSyncError
+from mailsort.monitor import Monitor, gmail_auth_lost, storage_failed
 from mailsort.prepare import MailSummary, summarize, summarize_message
 from mailsort.runtime import AlreadyRunning, run_lock, setup_logging, stop_on_sigterm
 from mailsort.sorter import (
@@ -174,9 +178,12 @@ def auth() -> None:
     typer.echo("Sur le VPS : copier ce fichier à côté de .env (scp), sans le commiter.")
 
 
-def _connect_gmail(*, authorize_if_missing: bool = False) -> gmail.Gmail:
+def _connect_gmail(
+    *, authorize_if_missing: bool = False, monitor: Monitor | None = None
+) -> gmail.Gmail:
     """Connexion à Gmail. Avec `authorize_if_missing`, ouvre le navigateur pour l'autorisation
-    si aucun jeton n'existe encore (usage local, sur le Mac, jamais sans terminal)."""
+    si aucun jeton n'existe encore (usage local, sur le Mac, jamais sans terminal). Un accès
+    refusé est signalé à la surveillance du VPS quand `monitor` est donné."""
     token = gmail.token_path()
     try:
         if authorize_if_missing and not token.exists() and _interactive():
@@ -188,6 +195,8 @@ def _connect_gmail(*, authorize_if_missing: bool = False) -> gmail.Gmail:
             gmail.run_auth_flow(gmail.client_secret_path(), token)  # message explicite
         return gmail.Gmail.connect(token)
     except gmail.GmailError as exc:
+        if monitor is not None and isinstance(exc, gmail.GmailAuthError):
+            gmail_auth_lost(monitor, str(exc))
         _abort(str(exc))
         raise  # pour le typage : _abort lève toujours
 
@@ -308,27 +317,51 @@ def _real_run(
     force: bool,
     report_csv: bool,
 ) -> None:
-    """Vrai passage (ou retri forcé) : verrou, journal, labels posés dans Gmail, bilan."""
+    """Vrai passage (ou retri forcé) : verrou, journal, labels posés dans Gmail, bilan.
+
+    Surveillance du VPS : les erreurs d'accès et de stockage sont signalées par le dossier de
+    dépôt ; un vrai passage réussi (pas un retri forcé) envoie son battement."""
     setup_logging()
     mode = "resort" if force else "run"
     db_path = _db_path()
+    monitor = Monitor.from_env()
+    started = time.monotonic()
     try:
         with run_lock(db_path), stop_on_sigterm():
             log.info("Début du passage (%s, requête « %s », limite %s)", mode, query, limit)
-            box = _connect_gmail(authorize_if_missing=True)
+            box = _connect_gmail(authorize_if_missing=True, monitor=monitor)
             client = _jev_client()
             with client, Database.open(db_path) as db:
-                report = _run_passage(box, client, db, cfg, query, limit, yes, force, report_csv)
+                report = _run_passage(
+                    box, client, db, cfg, query, limit, yes, force, report_csv, monitor=monitor
+                )
     except AlreadyRunning as exc:
         log.warning("%s", exc)
         _fail(str(exc))
     except (typer.Exit, typer.Abort, KeyboardInterrupt):
         raise
+    except sqlite3.DatabaseError as exc:
+        _storage_error(monitor, exc)
+    except OSError as exc:
+        if exc.errno != errno.ENOSPC:
+            log.exception("Erreur inattendue : passage arrêté")
+            raise
+        _storage_error(monitor, exc)
     except Exception:
         log.exception("Erreur inattendue : passage arrêté")
         raise
     if report.stopped:
         raise typer.Exit(code=2)
+    if not force and monitor.enabled:
+        monitor.resolve("storage")
+        monitor.heartbeat(time.monotonic() - started)
+
+
+def _storage_error(monitor: Monitor, exc: Exception) -> None:
+    """Base illisible ou disque plein : signalé à la surveillance, passage arrêté (code 1)."""
+    log.exception("Base illisible ou disque plein : passage arrêté")
+    storage_failed(monitor, str(exc))
+    _fail(f"Base illisible ou disque plein : {exc}")
 
 
 def _run_passage(
@@ -341,6 +374,8 @@ def _run_passage(
     yes: bool,
     force: bool,
     report_csv: bool,
+    *,
+    monitor: Monitor | None = None,
 ) -> RunReport:
     mode = "resort" if force else "run"
     with db.transaction():
@@ -380,6 +415,8 @@ def _run_passage(
     except (gmail.GmailError, jev.JevError) as exc:
         with db.transaction():
             db.finish_run(run_id, runner.report.as_stats(), str(exc))
+        if monitor is not None and isinstance(exc, gmail.GmailAuthError):
+            gmail_auth_lost(monitor, str(exc))
         _abort(_stop_message(exc))
         raise
 
