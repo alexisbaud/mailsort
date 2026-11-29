@@ -491,30 +491,6 @@ class Database:
             (_now(), json.dumps(dict(stats), ensure_ascii=False), error, run_id),
         )
 
-    def run_totals_since(self, since: datetime) -> dict[str, int]:
-        """Totaux des passages commencés depuis `since` : passages, nouveaux mails triés, tokens
-        envoyés à Jev. Sert aux résumés envoyés à la surveillance du VPS."""
-        totals = {"runs": 0, "new": 0, "input_tokens": 0}
-        rows = self._conn.execute(
-            "SELECT stats FROM runs WHERE started_at >= ?",
-            (since.astimezone(UTC).isoformat(timespec="seconds"),),
-        )
-        for row in rows:
-            totals["runs"] += 1
-            stats = json.loads(row["stats"]) if row["stats"] else {}
-            for key in ("new", "input_tokens"):
-                value = stats.get(key)
-                if isinstance(value, int):
-                    totals[key] += value
-        return totals
-
-    def corrections_since(self, since: datetime) -> int:
-        row = self._conn.execute(
-            "SELECT count(*) FROM corrections WHERE corrected_at >= ?",
-            (since.astimezone(UTC).isoformat(timespec="seconds"),),
-        ).fetchone()
-        return int(row[0])
-
     def last_run(self) -> dict[str, object] | None:
         row = self._conn.execute("SELECT * FROM runs ORDER BY id DESC LIMIT 1").fetchone()
         if row is None:

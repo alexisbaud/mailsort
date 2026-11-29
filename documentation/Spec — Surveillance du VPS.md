@@ -6,7 +6,9 @@ Un seul système surveille tout ce qui tourne sur le VPS d'Alexis (sites, applic
 
 **Périmètre de départ : mailsort seulement.** Au lancement, le gardien ne surveille que mailsort. Il est conçu pour surveiller ensuite n'importe quel programme, site ou service du VPS en ajoutant une entrée dans `config.yaml`, sans toucher à son code.
 
-**Rien ne sonne la nuit.** De 22h00 à 8h00, heure de Paris, aucune notification n'arrive sur le téléphone : ni celles du gardien, ni celles de healthchecks.io. Ce qui se passe la nuit est signalé au premier tour du gardien après 8h00, à 8h10.
+**Rien ne sonne la nuit.** De 22h00 à 8h00, heure de Paris, aucune notification n'arrive sur le téléphone : ni celles du gardien, ni celles de healthchecks.io. Une panne qui dure encore au matin est signalée au premier tour du gardien après 8h00, à 8h10.
+
+**Seulement les pannes.** Le téléphone ne reçoit que des alertes : quelque chose est arrêté, va casser ou demande une action. Aucun récapitulatif, aucun « Résolu », aucune information. Tout le reste (résolutions, interruptions du gardien, redémarrages, mises à jour en attente, résumés des applications) est enregistré et se consulte avec `vps-monitor status` et `vps-monitor alerts --history`.
 
 **Un tour toutes les 30 minutes, au plus.** Le gardien fait un tour toutes les 30 minutes, à :10 et :40, et aucun contrôle ne tourne plus souvent ; certains ne tournent qu'une fois par jour. Les applications gardent leur propre rythme : mailsort passe toujours 3 fois par jour.
 
@@ -70,7 +72,7 @@ Règle de conception : **healthchecks.io uniquement pour le strict nécessaire**
 ### ntfy
 
 - Serveur public `https://ntfy.sh` : un ntfy installé sur le VPS tomberait en même temps que lui.
-- **Un seul sujet**, `NTFY_TOPIC` dans `.env`, qui reçoit tous les messages : alertes, rappels, « Résolu », informations et récapitulatifs. Son nom est une suite aléatoire de 32 caractères, pour que personne ne puisse le deviner. C'est Alexis qui le génère (règle des secrets : il ne passe jamais par un dépôt ni par Claude Code).
+- **Un seul sujet**, `NTFY_TOPIC` dans `.env`, qui ne reçoit que les alertes et leurs rappels. Son nom est une suite aléatoire de 32 caractères, pour que personne ne puisse le deviner. C'est Alexis qui le génère (règle des secrets : il ne passe jamais par un dépôt ni par Claude Code).
 - **Pourquoi un seul** : l'application ntfy de l'iPhone ne permet pas de régler le son d'un sujet à part. Deux sujets n'apporteraient donc rien : tout arrive de la même façon. Ce qui distingue les messages, c'est leur titre, leur priorité et leur étiquette (section Niveaux). Le calme vient des règles anti-bruit et des heures calmes, pas d'un sujet silencieux.
 
 - Le volume attendu est très faible (quelques messages par semaine). Vérifier tout de même les limites du serveur public à la mise en route, et les noter dans la documentation du dépôt.
@@ -88,11 +90,11 @@ Chaque contrôle produit un état (OK ou en alerte) sous une **clé** unique, pa
 | **DNS** | Chaque tour (30 min) | Enregistrements A et AAAA de chaque domaine de la config, obtenus par DNS-over-HTTPS (Cloudflare, puis Google en secours) et comparés aux IP attendues | Enregistrement absent ou différent des IP attendues, **confirmé par un second essai 60 secondes plus tard** dans le même tour | Urgent | Un tour correct |
 | **Disque** | Chaque tour (30 min) | Occupation de chaque point de montage de la config (par défaut `/`) | Plus de 85 % : important ; plus de 95 % : urgent | Important / Urgent | Repassé sous 80 % |
 | **Mémoire** | Chaque tour (30 min) | Mémoire disponible (`MemAvailable`) | Moins de 10 % à 2 tours de suite | Important | Plus de 15 % à 2 tours de suite |
-| **Redémarrage du VPS** | Chaque tour (30 min) | Heure de démarrage du système, comparée à l'heure du tour précédent | Le VPS a redémarré depuis le tour précédent | Information | — (message unique) |
+| **Redémarrage du VPS** | Chaque tour (30 min) | Heure de démarrage du système, comparée à l'heure du tour précédent | Le VPS a redémarré depuis le tour précédent | Enregistré, pas de message | — |
 | **Certificats HTTPS** | 1 fois par jour | Date d'expiration du certificat de chaque site | Moins de 14 jours : important ; moins de 3 jours : urgent | Important / Urgent | Certificat renouvelé |
 | **Expiration des domaines** | 1 fois par jour | Date d'expiration de chaque domaine, lue par RDAP | Moins de 14 jours : important ; moins de 3 jours : urgent | Important / Urgent | Domaine renouvelé |
-| **Redémarrage nécessaire** | 1 fois par jour | Présence de `/var/run/reboot-required` | Présent depuis plus de 7 jours | Information, dans le récapitulatif | Fichier disparu |
-| **Mises à jour de sécurité** | 1 fois par jour | Nombre de mises à jour de sécurité en attente | Au moins une | Information, dans le récapitulatif | Plus aucune |
+| **Redémarrage nécessaire** | 1 fois par jour | Présence de `/var/run/reboot-required` | Présent depuis plus de 7 jours | Enregistré, visible dans `vps-monitor status` | Fichier disparu |
+| **Mises à jour de sécurité** | 1 fois par jour | Nombre de mises à jour de sécurité en attente | Au moins une | Enregistré, visible dans `vps-monitor status` | Plus aucune |
 
 Les contrôles quotidiens se font au premier tour après 8h00 (8h10). Le contrôle d'intégrité de `state.db` (section Robustesse) aussi.
 
@@ -116,11 +118,10 @@ Les contrôles quotidiens se font au premier tour après 8h00 (8h10). Le contrô
 | --- | --- | --- | --- |
 | `urgent` | Quelque chose est arrêté ou va casser | 4 (high) | `rotating_light` |
 | `important` | À regarder dans la journée | 4 (high) | `warning` |
-| `info` | Pour information, rien à faire | 1 (min) | `information_source` |
-| `report` | Récapitulatif | 1 (min) | `bar_chart` |
-| Résolution | Un problème a disparu | 1 (min) | `white_check_mark` |
+| `info` | Pour information, rien à faire | — (jamais envoyé) | — |
+| Résolution | Un problème a disparu | — (jamais envoyé) | — |
 
-Tous les niveaux partent sur le même sujet, avec **deux priorités seulement** : **4 pour tout ce qui demande une action** (alertes urgentes et importantes, rappels, regroupements d'alertes, « N alertes supplémentaires ») et **1 pour tout le reste** (récapitulatifs, « Résolu », informations, dont `guardian:gap`). Un message groupé (regroupement d'alertes, envoi de 8h10) prend la priorité 4 s'il contient au moins une alerte encore en cours, et 1 sinon : une alerte apparue puis résolue pendant la nuit compte comme un « Résolu ». L'étiquette donne l'emoji affiché devant le titre : c'est ce qui permet de distinguer d'un coup d'œil un urgent d'un important, ou une alerte d'un « Résolu ».
+Seuls les niveaux `urgent` et `important` partent sur le téléphone, avec la priorité 4 (alertes, rappels, regroupements d'alertes, « N alertes supplémentaires »). Les informations et les résolutions sont enregistrées dans `state.db`, avec leur heure et leur durée, et se consultent avec `vps-monitor alerts --history` : aucun message ne part pour elles. L'étiquette donne l'emoji affiché devant le titre, qui distingue d'un coup d'œil un urgent d'un important.
 
 ### Règles anti-bruit
 
@@ -129,10 +130,10 @@ Elles s'appliquent à tous les messages, quelle que soit leur origine : contrôl
 1. **Une seule alerte par clé.** Un message part quand une clé passe de OK à en alerte. Tant qu'elle reste en alerte, rien de plus, sauf les cas suivants.
 2. **Changement de niveau.** Si une alerte passe d'important à urgent (disque à 96 %), un nouveau message part tout de suite.
 3. **Rappel quotidien.** Si une clé est toujours en alerte 24 heures après son dernier message, un rappel part. Jamais plus d'un rappel par jour et par clé.
-4. **Résolution.** Quand la clé repasse OK, un message « Résolu » part, avec la durée du problème.
+4. **Résolution.** Quand la clé repasse OK, l'alerte est close et sa durée enregistrée. Aucun message ne part : on n'est prévenu que des pannes.
 5. **Regroupement.** Si 3 nouvelles alertes ou plus apparaissent dans le même tour (typiquement après un redémarrage), elles partent en un seul message qui les liste, au niveau de la plus grave.
 6. **Débit maximal.** Au plus 10 alertes (urgentes ou importantes) par heure. Au-delà, un seul message « N alertes supplémentaires, voir `vps-monitor alerts` », puis plus rien jusqu'à l'heure suivante.
-7. **Heures calmes** (22h00 – 08h00, heure de Paris) : **aucun message ne part, même urgent.** Les messages sont retenus et partent au premier tour après 8h00 (8h10), regroupés en un seul message, les urgents en premier. Une alerte apparue puis résolue pendant la nuit est quand même signalée à ce moment, avec sa durée. healthchecks.io est réglé pour ne rien envoyer non plus la nuit (section healthchecks.io).
+7. **Heures calmes** (22h00 – 08h00, heure de Paris) : **aucun message ne part, même urgent.** Les messages sont retenus et partent au premier tour après 8h00 (8h10), regroupés en un seul message, les urgents en premier. Seules les alertes encore en cours à ce moment partent : une alerte apparue puis résolue pendant la nuit est seulement enregistrée. healthchecks.io est réglé pour ne rien envoyer non plus la nuit (section healthchecks.io).
 8. **Silence pour maintenance.** `vps-monitor silence <clé ou source> <durée>` suspend les messages concernés, par exemple pendant un déploiement. Silencer une source fait taire toutes ses clés : celles de ses événements (`<source>:<clé>`) et celles des contrôles du gardien sur les entrées de la configuration qui portent cette source (`site:…`, `service:…`, `dns:…`, tâche). À la fin du silence, une clé encore en alerte envoie son message normalement.
 
 ### Format d'un message
@@ -169,8 +170,8 @@ Toute application du VPS s'intègre avec les mêmes 5 gestes. Seule la façon de
 | Battement | `notify heartbeat --source <app> [--duration <s>]` | `heartbeat(source, duration=None)` | À la fin de chaque passage **réussi**, et seulement là |
 | Alerte | `notify alert --source <app> --key <clé> --level urgent\|important --title "…" --body "…" [--until-success]` | `alert(source, key, level, title, body, until_success=False)` | Dès qu'un problème est constaté ; peut être rappelée à chaque passage, l'anti-bruit s'en charge |
 | Résolution | `notify resolve --source <app> --key <clé>` | `resolve(source, key)` | Quand le problème a disparu |
-| Résumé | `notify summary --source <app> [--period week\|month] --text "…"` | `summary(source, text, period="week")` | À chaque passage ou au moins une fois par semaine ; remplace le résumé précédent de la même période |
-| Information | `notify info --source <app> --title "…" --body "…"` | `info(source, title, body)` | Message ponctuel sans suivi, de niveau `info` |
+| Résumé | `notify summary --source <app> [--period week\|month] --text "…"` | `summary(source, text, period="week")` | Facultatif : enregistré et affiché par `vps-monitor status`, jamais envoyé |
+| Information | `notify info --source <app> --title "…" --body "…"` | `info(source, title, body)` | Facultatif : enregistré dans l'historique, jamais envoyé |
 
 ### Applications Docker : le dossier de dépôt
 
@@ -215,51 +216,13 @@ Toute application du VPS s'intègre avec les mêmes 5 gestes. Seule la façon de
 - **Source** : le nom du site sur la plateforme (le dossier `/srv/<site>`), pour que le silence posé par `vps-deploy` pendant un déploiement vise la bonne application. Pour mailsort : `mailsort`. Dans `config.yaml`, les entrées `sites`, `services` et `domains` peuvent porter le même champ `source` (par défaut `vps`) : un déploiement fait alors taire aussi les contrôles du gardien sur ce site.
 - **`until_success`** : l'alerte est résolue automatiquement au prochain battement. Utile pour les erreurs qui empêchent un passage de réussir.
 - **Code de sortie** : un passage raté se termine avec un code non nul, pour que systemd le marque en échec et que le gardien le voie, même si l'application n'a pas pu envoyer son alerte.
-- **Résumé** : 10 lignes au plus, en français, en Markdown simple. Il alimente les récapitulatifs.
+- **Résumé et information** : facultatifs. Ils sont acceptés et enregistrés (10 lignes au plus pour un résumé), mais ne partent jamais sur le téléphone.
 - **Jamais bloquant** : `notify` rend la main en moins de 5 secondes et n'échoue jamais. Pour tenir ce délai, il attend au plus 2 secondes la base et 2,5 secondes ntfy ; un message qui n'est pas parti reste dans la file, et le gardien le renvoie avec ses propres délais (5 s pour la base, 10 s pour ntfy) ; l'écriture d'un fichier de dépôt est locale et immédiate. En cas de problème, l'application l'écrit dans son journal et continue.
 - **Déclaration** : chaque application surveillée est déclarée dans `config.yaml` (section Installation) : unités systemd, heures de passage, sites, dossier de dépôt.
 
 **Stockage.** Tout passe par une base SQLite partagée, `/var/lib/vps-monitor/state.db`, en mode WAL avec un délai d'attente de 5 secondes. Tables : `alerts` (clé, niveau, état, début, dernier message, dernier rappel, silence jusqu'à), `outbox` (messages en attente d'envoi), `heartbeats` (source, dernier passage réussi, durée), `summaries` (source, période, texte, date), `log` (historique des messages envoyés). Les événements des dossiers de dépôt y sont enregistrés par le gardien, avec leur heure d'origine.
 
 **Exemple : mailsort.** Application Docker, branchée par son dossier de dépôt. Ses événements, leurs niveaux et ses clés sont décrits dans la [Spec v2.1 — corrections et gestion des erreurs](Spec%20v2.1%20%E2%80%94%20corrections%20et%20gestion%20des%20erreurs.md).
-
-## Récapitulatifs hebdomadaire et mensuel
-
-Deux récapitulatifs partent sur le sujet ntfy, au niveau `report`, pour voir que tout va bien sans ouvrir aucun journal :
-
-- **chaque dimanche à 10h00**, heure de Paris (timer `vps-weekly-report.timer`) : la semaine écoulée ;
-- **le dernier jour de chaque mois à 10h00** (timer `vps-monthly-report.timer`) : le mois écoulé. Si ce jour tombe un dimanche, seul le récapitulatif mensuel part, et il reprend aussi la semaine.
-
-Ci-dessous, le contenu du récapitulatif hebdomadaire ; le mensuel suit le même plan sur le mois.
-
-**Contenu, dans l'ordre :**
-
-1. **État général** en une ligne : « Tout va bien » ou « N alertes en cours ».
-2. **Alertes de la semaine** : ouvertes, résolues, encore en cours, avec leur durée, interruptions du gardien comprises.
-3. **VPS** : durée de fonctionnement, occupation du disque, mémoire moyenne, mises à jour de sécurité en attente, redémarrage nécessaire.
-4. **Sites et domaines** : disponibilité de la semaine en pourcentage, date d'expiration du certificat le plus proche, et date d'expiration du domaine le plus proche.
-5. **Applications** : le dernier résumé de chacune, et l'heure de son dernier passage réussi.
-
-**Exemple :**
-
-```text
-Titre : [VPS] Récapitulatif du 6 décembre
-Tout va bien.
-Alertes : 1 ouverte et résolue (site umi, 15 min, mardi).
-VPS : en marche depuis 23 jours · disque 41 % · mémoire 38 % · 2 mises à jour de sécurité en attente.
-Sites : 99,9 % · prochain certificat à renouveler le 2 février · prochain domaine le 14 juin.
-mailsort (dernier passage : dimanche 8h30) :
-  212 mails triés · 9 corrections · 1 description ajustée par Claude · dépense du mois : 0,82 $
-```
-
-Si le message dépasse la taille acceptée par ntfy, il est coupé et se termine par « suite : `vps-monitor report --now` ».
-
-**Ce que le mensuel ajoute :**
-
-- le nombre d'alertes du mois par application, et leur durée totale ;
-- la disponibilité du mois de chaque site et de chaque tâche (passages réussis sur passages prévus) ;
-- l'évolution de l'occupation du disque sur le mois ;
-- pour chaque application, son résumé du mois. Une application peut fournir un résumé mensuel distinct (geste Résumé avec la période `month`) ; à défaut, son dernier résumé est repris. Pour mailsort : mails triés, corrections, changements faits par Claude et dépense totale du mois.
 
 ## Robustesse du gardien
 
@@ -275,7 +238,7 @@ Le gardien surveille tout le reste : il doit donc être le programme le plus sim
 | --- | --- | --- |
 | Un contrôle plante ou dépasse son délai | Les autres contrôles continuent ; alerte important `guardian-check:<nom>` | Réussi |
 | Fichier de dépôt invalide | Déplacé dans `rejected/` ; alerte important `guardian:spool:<source>` | Réussi |
-| Gardien interrompu (le tour précédent date de plus de 45 minutes : VPS éteint, redémarrage long, timer arrêté) | Message d'information `guardian:gap` « Le gardien n'a pas tourné de X à Y », retenu jusqu'au premier tour après 8h00 s'il survient la nuit. C'est ce qui signale une panne de nuit réparée avant le matin. Un redémarrage normal (quelques minutes) ne déclenche rien | Réussi |
+| Gardien interrompu (le tour précédent date de plus de 45 minutes : VPS éteint, redémarrage long, timer arrêté) | Interruption enregistrée (`guardian:gap`, début et fin), visible dans `vps-monitor alerts --history`, sans message. Un gardien muet qui dure est signalé par healthchecks.io | Réussi |
 | Configuration invalide (YAML cassé, valeur impossible) | Continue avec la dernière configuration valide, copiée à chaque chargement réussi dans `/var/lib/vps-monitor/config.last-good.yaml` ; alerte important `guardian:config` avec le fichier et la ligne en cause | Réussi |
 | Aucune configuration valide (premier démarrage raté) | Envoie directement un message ntfy si possible (hors heures calmes) | **Échec**, avec l'explication |
 | ntfy injoignable | Les messages restent dans la file `outbox` et sont renvoyés à chaque tour, regroupés au retour de ntfy | **Échec** dès qu'un message urgent n'a pas pu partir à 2 tours de suite (un message retenu par les heures calmes ne compte pas) : Alexis reçoit le mail de healthchecks.io avec le texte « ntfy injoignable, N messages en attente » |
@@ -321,8 +284,8 @@ Lancé par `cd /opt/vps-monitor && sudo ./install.sh`, pour la première install
 - Copie `config/.env.example` vers `/etc/vps-monitor/.env` seulement s'il n'existe pas, et le signale.
 - Vérifie `config/config.yaml` avec `vps-monitor check-config` **avant** de le copier dans `/etc/vps-monitor/` ; s'il est invalide, ne copie rien et s'arrête avec un message clair.
 - Installe les liens des commandes, les unités systemd et `/etc/logrotate.d/vps-monitor`, puis lance `systemctl daemon-reload`.
-- **N'active pas** les timers : c'est une étape à part, faite à la mise en route.
-- Affiche à la fin ce qu'il reste à faire (remplir `.env`, se reconnecter pour les groupes, activer les timers).
+- **N'active pas** le timer du gardien : c'est une étape à part, faite à la mise en route.
+- Affiche à la fin ce qu'il reste à faire (remplir `.env`, se reconnecter pour les groupes, activer le timer).
 
 ### Unités systemd
 
@@ -350,24 +313,6 @@ AccuracySec=1min
 [Install]
 WantedBy=timers.target
 
-# /etc/systemd/system/vps-weekly-report.service : même modèle, ExecStart=/usr/local/bin/vps-monitor report --weekly
-# /etc/systemd/system/vps-weekly-report.timer
-[Timer]
-OnCalendar=Sun *-*-* 10:00:00 Europe/Paris
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-
-# /etc/systemd/system/vps-monthly-report.service : même modèle, ExecStart=/usr/local/bin/vps-monitor report --monthly
-# /etc/systemd/system/vps-monthly-report.timer
-[Timer]
-# ~01 = dernier jour du mois
-OnCalendar=*-*~01 10:00:00 Europe/Paris
-Persistent=true
-
-[Install]
-WantedBy=timers.target
 ```
 
 ### Configuration
@@ -378,8 +323,6 @@ timezone: Europe/Paris
 quiet_hours: {start: "22:00", end: "08:00", applies_to: all}   # même les urgents
 max_alerts_per_hour: 10
 reminder_after_hours: 24
-weekly_report: {day: sunday, time: "10:00"}
-monthly_report: {day: last, time: "10:00"}
 
 # Comptes ajoutés au groupe vpsmon par install.sh
 members: [alexis, deploy]
@@ -457,7 +400,6 @@ Toutes se lancent sur le VPS. Alexis peut demander à Claude Code de les lancer 
 | `vps-monitor alerts [--history]` | Alertes en cours ; avec `--history`, celles des 30 derniers jours |
 | `vps-monitor silence <clé ou source> <durée>` | Suspend les messages concernés (par exemple `silence mailsort 30m` pendant un déploiement) |
 | `vps-monitor unsilence <clé ou source>` | Annule un silence |
-| `vps-monitor report --now` | Envoie le récapitulatif de la semaine tout de suite ; avec --monthly, celui du mois |
 | `vps-monitor test [--ntfy \| --healthchecks-fail]` | Envoie un vrai message de test : sur le sujet ntfy, ou un signal « échec » à healthchecks.io |
 | `vps-monitor check-config [chemin]` | Vérifie une configuration (par défaut `/etc/vps-monitor/config.yaml`) sans rien lancer, et compare les heures de chaque tâche avec le timer de son service ; utilisée par `install.sh` avant de remplacer la configuration |
 | `vps-monitor guard` | Un tour du gardien (lancé par le timer, rarement à la main) |
@@ -474,9 +416,9 @@ Le détail des commandes est dans `doc/installation.md` du dépôt `vps-monitor`
 | 2. healthchecks.io | Alexis | Créer un compte gratuit, ajouter un contrôle `vps-gardien` de type Cron (`10,40 8-21 * * *`, `Europe/Paris`, grâce 15 minutes), vérifier que les mails partent, ajouter l'intégration ntfy (le sujet du gardien, « down » seulement), puis ranger l'adresse de signal dans son gestionnaire de mots de passe. |
 | 3. ntfy | Alexis | Générer lui-même le nom du sujet, installer l'application ntfy sur son iPhone et s'abonner à ce sujet. |
 | 4. Développement | Claude Code | Écrire le gardien, `notify`, la bibliothèque, la relève des dossiers de dépôt et `install.sh`, avec des tests : règles anti-bruit, heures de passage prévues (passages à l'heure d'été et d'hiver compris), heures calmes, dossiers de dépôt, contrôle DNS, chaque ligne du tableau Robustesse. Écrire `doc/installation.md`. |
-| 5. Déploiement | Alexis | Cloner le dépôt dans `/opt/vps-monitor`, lancer `sudo ./install.sh`, remplir `.env`, se reconnecter pour le groupe `vpsmon`, lancer `vps-monitor check-config`. Les timers ne sont activés qu'après le premier battement de mailsort (étape 7). |
-| 6. Essais | Alexis + Claude Code | En journée : `vps-monitor test --ntfy` (notification reçue ?), `vps-monitor test --healthchecks-fail` (mail et notification reçus ?), puis arrêter le timer du gardien juste après un tour, avant 21h00, attendre que healthchecks.io prévienne (environ 45 minutes), et relancer un tour à la main pour voir le retour et le message d'interruption. |
-| 7. mailsort | Claude Code + Alexis | Brancher mailsort selon la Spec v2.1, par son dossier de dépôt : battement, alertes, résumé, code de sortie. Faire un premier passage, vérifier que le gardien relève le battement, puis activer les timers. |
+| 5. Déploiement | Alexis | Cloner le dépôt dans `/opt/vps-monitor`, lancer `sudo ./install.sh`, remplir `.env`, se reconnecter pour le groupe `vpsmon`, lancer `vps-monitor check-config`. Le timer du gardien n'est activé qu'après le premier battement de mailsort (étape 7). |
+| 6. Essais | Alexis + Claude Code | En journée : `vps-monitor test --ntfy` (notification reçue ?), `vps-monitor test --healthchecks-fail` (mail et notification reçus ?), puis arrêter le timer du gardien juste après un tour, avant 21h00, attendre que healthchecks.io prévienne (environ 45 minutes), et relancer un tour à la main pour voir le retour (mail « up ») et l'interruption enregistrée dans `vps-monitor alerts --history`. |
+| 7. mailsort | Claude Code + Alexis | Brancher mailsort selon la Spec v2.1, par son dossier de dépôt : battement, alertes, code de sortie. Faire un premier passage, vérifier que le gardien relève le battement, puis activer le timer du gardien. |
 | 8. Autres applications | Claude Code | Les déclarer dans `config.yaml` au fil de l'eau (sites, services, domaines), donner un dossier de dépôt aux applications Docker qui ont des erreurs propres à signaler, et choisir une sonde extérieure pour le filtrage en entrée. |
 
 ## Questions ouvertes
@@ -484,7 +426,7 @@ Le détail des commandes est dans `doc/installation.md` du dépôt `vps-monitor`
 Aucune : tout est tranché.
 
 - [x] **Périmètre** : mailsort seulement au départ, d'autres programmes ajoutés par simple configuration.
-- [x] **Récapitulatifs** : chaque dimanche à 10h00, et le dernier jour du mois à 10h00.
+- [x] **Récapitulatifs** : aucun. Le téléphone ne reçoit que les pannes ; le reste se consulte avec `vps-monitor status`.
 - [x] **Heures calmes** : de 22h00 à 8h00, pour tous les messages, même urgents.
 - [x] **Nuit** : rien ne sonne, healthchecks.io compris (contrôle Cron, aucun signal « échec » la nuit, interruptions signalées à 8h10).
 - [x] **Rythme** : un tour du gardien toutes les 30 minutes, à :10 et :40 ; aucun contrôle plus fréquent, certains une fois par jour. mailsort garde ses 3 passages par jour.

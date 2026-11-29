@@ -36,7 +36,7 @@ from mailsort.db import Database
 from mailsort.engine import NONE_OPTION
 from mailsort.evaluate import DEFAULT_PAIRS, Evaluation, parse_pair
 from mailsort.labelsync import PARENT_KEY, LabelSyncError
-from mailsort.monitor import Monitor, gmail_auth_lost, storage_failed, week_summary
+from mailsort.monitor import Monitor, gmail_auth_lost, storage_failed
 from mailsort.prepare import MailSummary, summarize, summarize_message
 from mailsort.runtime import AlreadyRunning, run_lock, setup_logging, stop_on_sigterm
 from mailsort.sorter import (
@@ -320,7 +320,7 @@ def _real_run(
     """Vrai passage (ou retri forcé) : verrou, journal, labels posés dans Gmail, bilan.
 
     Surveillance du VPS : les erreurs d'accès et de stockage sont signalées par le dossier de
-    dépôt ; un vrai passage réussi (pas un retri forcé) envoie son résumé puis son battement."""
+    dépôt ; un vrai passage réussi (pas un retri forcé) envoie son battement."""
     setup_logging()
     mode = "resort" if force else "run"
     db_path = _db_path()
@@ -335,7 +335,6 @@ def _real_run(
                 report = _run_passage(
                     box, client, db, cfg, query, limit, yes, force, report_csv, monitor=monitor
                 )
-                summary = week_summary(db) if monitor.enabled and not report.stopped else None
     except AlreadyRunning as exc:
         log.warning("%s", exc)
         _fail(str(exc))
@@ -354,8 +353,6 @@ def _real_run(
     if report.stopped:
         raise typer.Exit(code=2)
     if not force and monitor.enabled:
-        if summary:
-            monitor.summary(summary)
         monitor.resolve("storage")
         monitor.heartbeat(time.monotonic() - started)
 

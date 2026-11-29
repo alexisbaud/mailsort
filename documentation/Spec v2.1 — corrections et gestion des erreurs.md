@@ -241,7 +241,7 @@ mailsort est une application Docker : il suit le contrat de la Spec — Surveill
 | Budget Claude atteint | `claude-budget` | important | Au début du mois suivant | Aucune, ou relever le budget |
 | Corrections en masse en quarantaine | `quarantine:<label>` | important | Quand la quarantaine est libérée, ou au bout de 7 jours | `mailsort corrections release` si c'étaient de vraies corrections |
 
-**Résumés pour les récapitulatifs**, mis à jour à chaque passage : un résumé de la semaine (mails triés, corrections d'Alexis, changements faits par Claude, dossiers en attente, dépense du mois pour Jev et pour Claude), et un résumé du mois avec `--period month` (les mêmes chiffres sur le mois, et la dépense totale du mois).
+**Pas de résumé.** La surveillance ne prévient que des pannes : mailsort n'envoie ni résumé ni information. Les chiffres (dernier passage, mails triés, corrections, dépense du mois) se lisent avec `mailsort status`.
 
 ## Questions ouvertes
 

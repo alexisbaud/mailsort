@@ -3,8 +3,9 @@
 mailsort tourne dans un conteneur Docker : il ne parle pas directement à la surveillance. Il
 écrit un petit fichier JSON par geste (format v1) dans son dossier de dépôt, monté sur
 `/monitor` (variable `MAILSORT_MONITOR_DIR`). Le gardien du VPS relève ces fichiers toutes les
-30 minutes, applique les règles anti-bruit et envoie les messages. Contrat complet :
-documentation/Spec — Surveillance du VPS.md, section « Intégration des applications ».
+30 minutes, applique les règles anti-bruit et n'envoie sur le téléphone que les pannes.
+Contrat complet : documentation/Spec — Surveillance du VPS.md, section « Intégration des
+applications ».
 
 - Sans `MAILSORT_MONITOR_DIR`, ou si le dossier n'existe pas (sur le Mac par exemple), rien
   n'est écrit.
@@ -21,15 +22,8 @@ import json
 import logging
 import os
 import secrets
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
-from zoneinfo import ZoneInfo
-
-from mailsort.jev import cost_usd
-
-if TYPE_CHECKING:
-    from mailsort.db import Database
 
 log = logging.getLogger("mailsort")
 
@@ -117,9 +111,6 @@ class Monitor:
     def resolve(self, key: str) -> bool:
         return self.write({"type": "resolve", "key": key})
 
-    def summary(self, text: str, period: str = "week") -> bool:
-        return self.write({"type": "summary", "text": _cut(text, MAX_TEXT), "period": period})
-
 
 # ------------------------------------------------------------ messages de mailsort
 
@@ -137,29 +128,6 @@ STORAGE_BODY = (
     "À faire : `df -h`, puis le journal de mailsort "
     "(sudo tail /srv/mailsort/data/logs/mailsort.log)."
 )
-
-
-PARIS = ZoneInfo("Europe/Paris")
-
-
-def month_start(now: datetime) -> datetime:
-    """Début du mois calendaire en cours, à l'heure de Paris."""
-    local = now.astimezone(PARIS)
-    return local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-
-
-def week_summary(db: Database, now: datetime | None = None) -> str:
-    """Résumé de la semaine pour les récapitulatifs du gardien (10 lignes au plus)."""
-    now = now or datetime.now(UTC)
-    week = db.run_totals_since(now - timedelta(days=7))
-    corrections = db.corrections_since(now - timedelta(days=7))
-    month = db.run_totals_since(month_start(now))
-    spend = f"{cost_usd(month['input_tokens']):.2f}".replace(".", ",")
-    return (
-        f"7 derniers jours : {week['new']} mails triés · {corrections} corrections · "
-        f"{week['runs']} passages\n"
-        f"Dépense Jev du mois : {spend} $"
-    )
 
 
 def _first_line(text: str, limit: int = 300) -> str:

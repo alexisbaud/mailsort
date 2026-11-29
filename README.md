@@ -129,12 +129,12 @@ Sur le VPS, mailsort est surveillé par le gardien commun (`vps-monitor`, dépô
 [`documentation/`](documentation)). mailsort ne lui parle pas directement : il écrit un petit
 fichier JSON par événement dans son **dossier de dépôt**, `/var/spool/vps-monitor/mailsort` sur
 le VPS, monté sur `/monitor` dans le conteneur (`MAILSORT_MONITOR_DIR`). Le gardien relève ces
-fichiers toutes les 30 minutes (à :10 et :40) et envoie les messages sur le téléphone.
+fichiers toutes les 30 minutes (à :10 et :40) et ne prévient sur le téléphone que des pannes :
+mailsort n'envoie ni résumé ni information.
 
 | Événement | Quand |
 | --- | --- |
 | Battement | À la fin de chaque vrai passage réussi, et seulement là (jamais pour un passage à blanc, `resort` ou une autre commande) |
-| Résumé de la semaine | Juste avant le battement : mails triés et corrections des 7 derniers jours, dépense Jev du mois |
 | Alerte `gmail-auth` (urgente) | Gmail refuse l'accès ; résolue au prochain passage réussi |
 | Alerte `storage` (urgente) | Base illisible ou disque plein ; résolue au prochain passage réussi |
 

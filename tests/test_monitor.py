@@ -4,14 +4,14 @@ import json
 import os
 import sqlite3
 import stat
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 
 import pytest
 from test_cli import _real_setup, runner
 
 from mailsort.cli import app
 from mailsort.db import Database
-from mailsort.monitor import MAX_TEXT, MAX_TITLE, Monitor, month_start, week_summary
+from mailsort.monitor import MAX_TEXT, MAX_TITLE, Monitor
 
 
 def _events(directory):
@@ -42,18 +42,17 @@ def test_disabled_without_variable_or_directory(monkeypatch, tmp_path):
 def test_writes_v1_files_atomically(spool):
     monitor = Monitor.from_env()
     assert monitor.heartbeat(12.3456)
-    assert monitor.alert("gmail-auth", "urgent", "Titre", "Corps", until_success=True)
+    assert monitor.alert("gmail-auth", "urgent", "Titre é", "Corps", until_success=True)
     assert monitor.resolve("storage")
-    assert monitor.summary("Résumé é")
 
     files = sorted(os.listdir(spool))
-    assert len(files) == 4
+    assert len(files) == 3
     assert not [f for f in files if f.startswith(".")]  # aucun fichier temporaire restant
     for name in files:
         assert name.endswith(".json")
         assert stat.S_IMODE((spool / name).stat().st_mode) == 0o640
 
-    heartbeat, alert, resolve, summary = _events(spool)
+    heartbeat, alert, resolve = _events(spool)
     assert heartbeat["v"] == 1 and heartbeat["type"] == "heartbeat"
     assert heartbeat["duration"] == 12.346
     assert datetime.strptime(heartbeat["ts"], "%Y-%m-%dT%H:%M:%SZ")
@@ -63,12 +62,11 @@ def test_writes_v1_files_atomically(spool):
         "type": "alert",
         "key": "gmail-auth",
         "level": "urgent",
-        "title": "Titre",
+        "title": "Titre é",
         "body": "Corps",
         "until_success": True,
     }
     assert resolve["key"] == "storage"
-    assert summary["text"] == "Résumé é" and summary["period"] == "week"
     assert "source" not in alert  # la source est imposée par le dossier
 
 
@@ -89,43 +87,18 @@ def test_never_raises_when_directory_is_read_only(spool):
     assert os.listdir(spool) == []
 
 
-# ================================================================ résumé
-
-
-def test_week_summary(tmp_path):
-    now = datetime(2026, 12, 6, 9, 0, tzinfo=UTC)
-    with Database.open(tmp_path / "s.db") as db:
-        with db.transaction():
-            for days_ago, new, tokens in ((1, 10, 1_000_000), (3, 5, 0), (10, 99, 1_000_000)):
-                run_id = db.start_run("run")
-                db.finish_run(run_id, {"new": new, "input_tokens": tokens})
-                started = (now - timedelta(days=days_ago)).isoformat(timespec="seconds")
-                db._conn.execute("UPDATE runs SET started_at = ? WHERE id = ?", (started, run_id))
-        text = week_summary(db, now)
-    # 7 derniers jours : 2 passages, 15 mails ; mois de décembre : seul le passage d'il y a
-    # 1 jour (celui d'il y a 10 jours est en novembre).
-    assert text.startswith("7 derniers jours : 15 mails triés · 0 corrections · 2 passages")
-    assert "Dépense Jev du mois : 0,04 $" in text
-
-
-def test_month_start_is_paris_time():
-    # 30 novembre 23h30 UTC = 1er décembre 0h30 à Paris : déjà décembre.
-    start = month_start(datetime(2026, 11, 30, 23, 30, tzinfo=UTC))
-    assert (start.month, start.day, start.hour) == (12, 1, 0)
-
-
 # ================================================================ branchement
 
 
-def test_successful_run_sends_summary_then_heartbeat(monkeypatch, tmp_path, spool):
+def test_successful_run_sends_heartbeat_and_no_summary(monkeypatch, tmp_path, spool):
     _, _, config = _real_setup(monkeypatch, tmp_path)
     result = runner.invoke(app, ["run", *config])
     assert result.exit_code == 0, result.output
     events = _events(spool)
-    assert [e["type"] for e in events] == ["summary", "resolve", "heartbeat"]
-    assert events[0]["text"].startswith("7 derniers jours : 2 mails triés")
-    assert events[1]["key"] == "storage"
-    assert events[2]["duration"] >= 0
+    # Seulement les pannes arrivent sur le téléphone : aucun résumé, aucune information.
+    assert [e["type"] for e in events] == ["resolve", "heartbeat"]
+    assert events[0]["key"] == "storage"
+    assert events[1]["duration"] >= 0
 
 
 def test_dry_run_and_resort_send_no_heartbeat(monkeypatch, tmp_path, spool):
