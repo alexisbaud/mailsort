@@ -6,6 +6,9 @@
 #   /srv/mailsort/.env          ← secrets (modèle : deploy/.env.example), jamais dans Git
 #   /srv/mailsort/.release      ← IMAGE_TAG=sha-xxxxxxx, écrit par vps-deploy
 #   /srv/mailsort/data/         ← token.json, mailsort.db, logs/ (propriétaire : 10001)
+#   /var/spool/vps-monitor/mailsort/ ← dossier de dépôt de la surveillance du VPS (vps-monitor),
+#                                 créé par son install.sh (10001:vpsmon, 2770) AVANT le premier
+#                                 passage : sinon Docker le crée au nom de root.
 #
 # Lancer un passage à la main, sur le VPS :
 #   site mailsort run --rm mailsort run              # vrai passage
@@ -42,8 +45,11 @@ services:
       GOOGLE_TOKEN_FILE: /data/token.json
       GOOGLE_CLIENT_SECRET_FILE: /data/credentials.json
       MAILSORT_LABELS: /app/labels.yaml
+      # Surveillance du VPS : battement, alertes et résumé, un fichier JSON par événement.
+      MAILSORT_MONITOR_DIR: /monitor
     volumes:
       - ./data:/data
+      - /var/spool/vps-monitor/mailsort:/monitor
     stop_grace_period: 30s
 
   # Vérification d'une nouvelle version, lancée par vps-deploy avant de l'adopter : le

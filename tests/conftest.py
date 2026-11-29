@@ -7,7 +7,13 @@ def _isolate_from_local_files(monkeypatch, tmp_path):
     sans cette isolation, un test pourrait ouvrir le navigateur pour une autorisation Google
     ou appeler les vrais services."""
     monkeypatch.setattr("mailsort.cli.load_dotenv", lambda *args, **kwargs: False)
-    for name in ("TYPESAFE_API_KEY", "JEV_MODEL", "TYPESAFE_BASE_URL", "MAILSORT_USER_EMAILS"):
+    for name in (
+        "TYPESAFE_API_KEY",
+        "JEV_MODEL",
+        "TYPESAFE_BASE_URL",
+        "MAILSORT_USER_EMAILS",
+        "MAILSORT_MONITOR_DIR",
+    ):
         monkeypatch.delenv(name, raising=False)
     secrets = tmp_path / "secrets"
     secrets.mkdir()
