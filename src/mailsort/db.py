@@ -749,6 +749,13 @@ class Database:
     def delete_gmail_label(self, key: str) -> None:
         self._conn.execute("DELETE FROM gmail_labels WHERE key = ?", (key,))
 
+    def forget_applied(self, message_id: str, label_id: str) -> None:
+        """Le programme a retiré lui-même ce label de ce mail (pas une correction)."""
+        self._conn.execute(
+            "DELETE FROM applied_labels WHERE message_id = ? AND label_id = ?",
+            (message_id, label_id),
+        )
+
     def forget_label(self, label_id: str) -> None:
         """Le label a disparu de Gmail : plus aucun mail ne le porte. On oublie qu'il était posé
         et les verrous qui le concernent (l'historique des corrections est gardé)."""

@@ -30,6 +30,7 @@ from mailsort.clean import (
 )
 from mailsort.config import (
     FAMILIES,
+    REPLY_LABEL_ID,
     SECONDARY_TYPE_QUESTION,
     TYPE_QUESTION,
     Config,
@@ -65,6 +66,7 @@ from mailsort.sorter import (
     note_title,
     notes_summary,
     preview_sync,
+    reply_too_old,
     write_rows_csv,
 )
 
@@ -1284,6 +1286,63 @@ def labels_delete(
             _fail(str(exc))
     log.info("Label supprimé de Gmail : %s (%s)", link.name, label_id)
     typer.echo(f"Label « {link.name} » supprimé de Gmail.")
+
+
+@labels_app.command("clear-to-reply")
+def labels_clear_to_reply(
+    confirm: Annotated[bool, typer.Option("--confirm", help="Confirme le retrait.")] = False,
+    config: ConfigPath = Path("labels.yaml"),
+) -> None:
+    """Retire ✉️ To Reply de tous les mails où le programme l'a posé (pas ceux posés à la main).
+
+    Ce retrait n'est pas une correction. Au passage suivant, To Reply revient seulement sur les
+    mails reçus depuis moins de `reply_max_age_days` jours qui le méritent encore.
+    """
+    cfg = _load_config(config)
+    db_path = _db_path()
+    with Database.open(db_path) as db:
+        link = db.gmail_labels().get(REPLY_LABEL_ID)
+        message_ids = db.messages_with_label(REPLY_LABEL_ID)
+        if link is None or not message_ids:
+            typer.echo("Aucun ✉️ To Reply posé par le programme : rien à retirer.")
+            return
+        now = time.time()
+        records = {m: db.get_message(m) for m in message_ids}
+        recent = sum(
+            1
+            for record in records.values()
+            if record is not None and not reply_too_old(cfg, record.internal_date, now)
+        )
+        days = cfg.settings.reply_max_age_days
+        if not confirm:
+            _fail(
+                f"Retirerait ✉️ To Reply de {len(message_ids)} mail(s), sans compter de "
+                f"correction. {recent} reçu(s) depuis moins de {days} jours le retrouveront au "
+                "passage suivant s'ils le méritent encore. Relancer avec --confirm pour le faire."
+            )
+        box = _connect_gmail()
+        setup_logging()
+        done = 0
+        try:
+            with run_lock(db_path):
+                for message_id in message_ids:
+                    with db.transaction():
+                        db.add_intents(message_id, remove=[REPLY_LABEL_ID])
+                    with suppress(gmail.GmailNotFoundError):  # mail supprimé entre-temps
+                        box.modify_labels(message_id, [], [link.gmail_id])
+                    with db.transaction():
+                        db.forget_applied(message_id, REPLY_LABEL_ID)
+                        db.confirm_intents(message_id)
+                    done += 1
+        except AlreadyRunning as exc:
+            _fail(str(exc))
+        except gmail.GmailError as exc:
+            _fail(f"{exc}\n{done} mail(s) traité(s) ; relancer la commande pour finir.")
+    log.info("✉️ To Reply retiré à la main de %d mail(s) (clear-to-reply)", done)
+    typer.echo(
+        f"✉️ To Reply retiré de {done} mail(s). Au passage suivant, il revient seulement sur "
+        f"les mails de moins de {days} jours qui le méritent encore ({recent} au plus)."
+    )
 
 
 @db_app.command("backup")

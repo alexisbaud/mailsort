@@ -443,6 +443,44 @@ def test_labels_delete_command(monkeypatch, tmp_path):
     assert "m1" in service.messages_by_id  # le mail reste
 
 
+def test_labels_clear_to_reply_command(monkeypatch, tmp_path):
+    """Retire tous les ✉️ To Reply du programme, sans correction ; seuls les mails récents le
+    retrouvent au passage suivant."""
+    MAIL_DATE = 1795512600000  # date Gmail des mails de test
+
+    service, fake, config = _real_setup(monkeypatch, tmp_path)
+    fake.by_subject["Facture"] = {
+        **fake.by_subject["Facture"],
+        "nouls": {"banking": 0.9, "to_reply": 0.95},
+    }
+    reply = "02-Actions/✉️ To Reply"
+    assert runner.invoke(app, ["run", *config]).exit_code == 0
+    assert reply in service.names_on("m1")
+
+    dry = runner.invoke(app, ["labels", "clear-to-reply", *config])
+    assert dry.exit_code == 1
+    assert "1 mail(s)" in dry.output and "--confirm" in dry.output
+    assert reply in service.names_on("m1")
+
+    done = runner.invoke(app, ["labels", "clear-to-reply", "--confirm", *config])
+    assert done.exit_code == 0, done.output
+    assert reply not in service.names_on("m1")
+
+    # Mail récent (un jour) : To Reply revient, sans correction.
+    again = runner.invoke(app, ["run", *config])
+    assert again.exit_code == 0, again.output
+    assert "corrections manuelles" not in again.output
+    assert reply in service.names_on("m1")
+
+    # Mail de plus de 14 jours : après un nouveau retrait, il ne revient pas.
+    runner.invoke(app, ["labels", "clear-to-reply", "--confirm", *config])
+    monkeypatch.setattr("mailsort.sorter._now", lambda: MAIL_DATE / 1000 + 15 * 86_400)
+    last = runner.invoke(app, ["run", *config])
+    assert last.exit_code == 0, last.output
+    assert "corrections manuelles" not in last.output
+    assert reply not in service.names_on("m1")
+
+
 def test_eval_command(monkeypatch, tmp_path):
     service, fake, config = _real_setup(monkeypatch, tmp_path, labels={"L_pay": "💳 Paiements"})
     for message_id in ("m1", "m2"):  # référence posée sur « Facture » et sur « Rien »

@@ -88,8 +88,14 @@ passage s'arrête au lieu d'échouer sur chaque mail restant. Le suivant reprend
 STOPPING_ERRORS = (GmailAuthError, GmailQuotaError, JevAuthError, LabelSyncError)
 """Erreurs qui arrêtent le passage : réessayer mail par mail ne servirait à rien."""
 
-REPLY_MAX_AGE_DAYS = 14
-"""✉️ To Reply n'est jamais posé sur un mail reçu il y a plus longtemps (v2.1, correction 3)."""
+
+def reply_too_old(config: Config, internal_date: int | None, now: float) -> bool:
+    """Mail reçu il y a plus de `reply_max_age_days` jours : ✉️ To Reply n'y est jamais posé
+    (v2.1, correction 3). `now` en secondes, `internal_date` en millisecondes."""
+    if internal_date is None:
+        return False
+    return (now * 1000 - internal_date) > config.settings.reply_max_age_days * 86_400_000
+
 
 REPOST_STATE = "repost_pending"
 """Labels supprimés dans Gmail dont la remise sur leurs mails n'est pas terminée."""
@@ -1083,10 +1089,8 @@ class Runner(Classifier):
             )
 
     def _too_old(self, internal_date: int | None) -> bool:
-        """Mail reçu il y a plus de 14 jours (date de réception Gmail)."""
-        if internal_date is None:
-            return False
-        return (_now() * 1000 - internal_date) > REPLY_MAX_AGE_DAYS * 86_400_000
+        """Mail reçu il y a plus de `reply_max_age_days` jours (date de réception Gmail)."""
+        return reply_too_old(self.config, internal_date, _now())
 
     def _probability(
         self, probabilities: Mapping[str, Mapping[str, float]], label_id: str

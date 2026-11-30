@@ -349,7 +349,7 @@ Un mail qu'Alexis met à la corbeille compte comme une **acceptation de 🗑️ 
 
 **Garde-fous :**
 
-- Un mail protégé (💳 Payments, 📄 Official Documents, 🎟️ Tickets & Bookings, 👨‍👩‍👧 Family & Friends ou ✉️ To Reply) ne compte pas : le supprimer ne veut pas dire qu'il était sans intérêt.
+- Un mail protégé (💳 Payments, 📄 Official Documents, 🎟️ Tickets & Bookings ou 👨‍👩‍👧 Family & Friends) ne compte pas : le supprimer ne veut pas dire qu'il était sans intérêt. ✉️ To Reply ne protège pas : supprimer un mail une fois l'action faite compte bien pour 🗑️ Deletable.
 - Une suppression ne touche qu'au seuil de Deletable, jamais à celui d'un autre label.
 - Supprimer un mail qui avait déjà Deletable est enregistré comme une acceptation ; comme sa note dépasse déjà le seuil, il ne change pas le seuil.
 - `mailsort corrections --summary` compte les suppressions à part.

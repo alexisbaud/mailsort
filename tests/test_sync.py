@@ -338,6 +338,23 @@ def test_to_reply_never_posed_on_old_mail(db, monkeypatch):
     assert service.names_on("m3") == {FAMILY}
 
 
+def test_to_reply_posed_on_mail_younger_than_the_limit(db, monkeypatch):
+    monkeypatch.setattr("mailsort.sorter._now", lambda: MAIL_DATE / 1000 + 13 * 86_400)
+    service = mailbox()
+    sort(service, db)
+    assert REPLY in service.names_on("m3")
+
+
+def test_to_reply_added_by_hand_on_old_mail_is_kept(db, monkeypatch):
+    service = mailbox()
+    sort(service, db)
+    service.set_labels("m1", PAY, BANKING, REPLY)  # Alexis : « à répondre »
+    monkeypatch.setattr("mailsort.sorter._now", lambda: MAIL_DATE / 1000 + 200 * 86_400)
+    sort(service, db)
+    _, report, _ = sort(service, db)
+    assert REPLY in service.names_on("m1")
+
+
 def test_to_reply_is_kept_when_rules_change(db, tmp_path, monkeypatch):
     service = mailbox()
     sort(service, db)
@@ -346,7 +363,7 @@ def test_to_reply_is_kept_when_rules_change(db, tmp_path, monkeypatch):
         next(lb for lb in raw["labels"] if lb["id"] == "to_reply")["threshold"] = 0.99
 
     # Même vieux, et même si le seuil ne le poserait plus : il reste.
-    monkeypatch.setattr("mailsort.sorter._now", lambda: MAIL_DATE / 1000 + 30 * 86_400)
+    monkeypatch.setattr("mailsort.sorter._now", lambda: MAIL_DATE / 1000 + 200 * 86_400)
     _, report, _ = sort(service, db, config=config_with(tmp_path, stricter))
     assert REPLY in service.names_on("m3")
     assert report.removed["to_reply"] == 0

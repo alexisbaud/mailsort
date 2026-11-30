@@ -26,6 +26,7 @@ settings:
   yes_no_min_by_family:      # seuil d'une famille, à la place de yes_no_min
     domain: 0.70
   doubt_min: 0.50            # entre doubt_min et le seuil : doute noté, label non posé
+  reply_max_age_days: 14     # ✉️ To Reply jamais posé sur un mail plus vieux (au moment de le poser)
   parents:                   # label parent Gmail de chaque famille (numéroté pour l'ordre dans Gmail)
     type: 01-Types
     domain: 03-Domains
@@ -262,7 +263,7 @@ labels:
     name: "✉️ To Reply"
     family: action
     color: "#b1b1b1"
-    protects_from: [deletable]
+    # Pas de protects_from : un mail qui demande une action peut être supprimable une fois fait.
     description: >
       A message that expects an answer or a specific action from the user: a
       person asking a question, making a request or waiting for a
@@ -277,12 +278,14 @@ labels:
     color: "#d93025"
     threshold: 0.55
     description: >
-      A message with no value once read or once its date has passed:
-      advertising, social network notifications, generic reminders, expired
-      offers, mailing list subscription confirmations, surveys. Not:
-      invitations addressed personally to the user (collaboration, team,
-      code repository), alerts about unusual account activity, anything the
-      user may need to act on or prove later.
+      A message with no value once read, once its date has passed or once
+      the one-off action it asks for is done: advertising, social network
+      notifications, generic reminders, expired offers, mailing list
+      subscription confirmations, surveys, automated requests to log in,
+      click a button or confirm something. Not: messages written personally
+      to the user by someone, invitations addressed personally to the user
+      (collaboration, team, code repository), alerts about unusual account
+      activity, anything the user may need to prove or keep later.
 
   # --------------------------------------------------------------- System
   - id: to_review
