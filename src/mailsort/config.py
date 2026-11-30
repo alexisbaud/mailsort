@@ -95,6 +95,8 @@ class Settings(_Strict):
     yes_no_min_by_family: dict[YesNoFamily, Probability] = Field(default_factory=dict)
     """Seuil oui/non d'une famille, à la place de `yes_no_min`."""
     doubt_min: Probability
+    reply_max_age_days: int = Field(14, ge=1)
+    """✉️ To Reply n'est jamais posé sur un mail plus vieux, au moment où il serait posé."""
     parents: dict[Family, str]
     visibility: dict[Family, Visibility]
 
@@ -210,6 +212,7 @@ class Config(_Strict):
                 "yes_no_min": settings.yes_no_min,
                 "yes_no_min_by_family": dict(sorted(settings.yes_no_min_by_family.items())),
                 "doubt_min": settings.doubt_min,
+                "reply_max_age_days": settings.reply_max_age_days,
                 "labels": [
                     [
                         lb.id,

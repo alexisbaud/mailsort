@@ -32,8 +32,10 @@ Le programme travaille avec l'identifiant Gmail de chaque label, jamais avec son
 
 - Retirer To Reply n'est un refus que si Alexis n'a rien envoyé dans le fil depuis ce mail. Sinon, c'est simplement « répondu », sans effet sur l'apprentissage.
 - Dès qu'il voit une réponse d'Alexis dans le fil, le programme retire lui-même To Reply. Ce retrait n'est pas une correction.
-- To Reply n'est jamais posé sur un mail reçu il y a plus de 14 jours, même quand un seuil appris s'applique aux anciens mails.
-- Un mail qui a déjà To Reply le garde, quel que soit son âge : un recalcul de seuil ne le retire jamais. Seuls Alexis ou une réponse détectée l'enlèvent.
+- To Reply n'est jamais posé sur un mail reçu il y a plus de 14 jours (réglable : `reply_max_age_days`), même quand un seuil appris s'applique aux anciens mails.
+- Un mail qui a reçu To Reply quand il était récent le garde, quel que soit son âge ensuite : un recalcul de seuil ne le retire jamais. Seuls Alexis ou une réponse détectée l'enlèvent.
+- `mailsort labels clear-to-reply --confirm` retire tous les To Reply posés par le programme (pas ceux posés à la main), sans compter de correction. Utilisée une fois le 30/11 pour enlever ceux des premiers passages, posés sur de vieux mails.
+- To Reply ne protège pas de 🗑️ Deletable : un mail qui demande une action porte les deux, et Alexis le supprime une fois l'action faite.
 
 ### 4. Mes propres adresses
 

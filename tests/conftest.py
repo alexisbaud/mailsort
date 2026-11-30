@@ -27,5 +27,5 @@ def _isolate_from_local_files(monkeypatch, tmp_path):
     # Les nouvelles tentatives Gmail n'attendent pas pendant les tests.
     monkeypatch.setattr("mailsort.gmail._sleep", lambda seconds: None)
     # Heure figée : un jour après la date Gmail des mails de test (`gmail_message`), pour que
-    # la règle des 14 jours de ✉️ To Reply ne dépende pas du jour où les tests tournent.
+    # la règle d'âge de ✉️ To Reply ne dépende pas du jour où les tests tournent.
     monkeypatch.setattr("mailsort.sorter._now", lambda: FIXED_NOW)

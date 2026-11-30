@@ -87,7 +87,7 @@ Les descriptions sont en anglais, car c'est ce que Jev lira. Elles décrivent de
 | ✈️ Travels | Domaine | `#99d7e4` | Trips outside daily life: long-distance transport, accommodation, stays, visas and travel formalities, tax-free shopping refunds, car rental, travel insurance, activities at the destination. Not: daily commuting or local mobility, travel promotions and discount codes, newsletters from transport companies. |
 | 👨‍👩‍👧 Family & Friends | Domaine | `#fbe983` | Personal exchanges with family, friends, a partner or acquaintances: messages written by someone close to the user, including a sender sharing the user's family name, emails forwarded by them, personal invitations, group money pots between friends. Not: automated messages, even when signed with a first name; colleagues or clients in a professional context; customer service agents. |
 | ✉️ To Reply | Action | `#b1b1b1` | A message that expects an answer or a specific action from the user: a person asking a question, making a request or waiting for a confirmation, or an organization asking for a document or an action before a deadline. Not: automatic notifications that require nothing, promotional calls to action, review requests and satisfaction surveys, verification codes the user requested. |
-| 🗑️ Deletable | Nettoyage | `#d93025` | A message with no value once read or once its date has passed: advertising, social network notifications, generic reminders, expired offers, mailing list subscription confirmations, surveys. Not: invitations addressed personally to the user (collaboration, team, code repository), alerts about unusual account activity, anything the user may need to act on or prove later. |
+| 🗑️ Deletable | Nettoyage | `#d93025` | A message with no value once read, once its date has passed or once the one-off action it asks for is done: advertising, social network notifications, generic reminders, expired offers, mailing list subscription confirmations, surveys, automated requests to log in, click a button or confirm something. Not: messages written personally to the user by someone, invitations addressed personally to the user (collaboration, team, code repository), alerts about unusual account activity, anything the user may need to prove or keep later. |
 | 🤔 To Review | Technique | `#ffae47` | Posé par le code, pas par Jev (voir Règles de décision). |
 
 ## Règles de décision
@@ -102,8 +102,8 @@ Jev donne une probabilité entre 0 et 1 pour chaque label ; le code décide ensu
 
    🔁 Subscriptions & Services et 💳 Payments peuvent aller ensemble : la facture d'un abonnement prélevé (Claude, par exemple) porte les deux. Un simple rappel d'échéance n'a que 🔁 Subscriptions & Services.
 4. **Autres labels.** Chaque question oui/non a un seuil : 0,70 pour les domaines (`yes_no_min_by_family`), 0,55 pour 🗑️ Deletable (seuil propre au label), 0,80 pour ✉️ To Reply (`yes_no_min`, par défaut). Le label est posé si sa probabilité atteint son seuil.
-5. **Protections.** 🗑️ Deletable n'est jamais posé si le mail a aussi 💳 Payments, 📄 Official Documents, 🎟️ Tickets & Bookings, 👨‍👩‍👧 Family & Friends ou ✉️ To Reply.
-6. **Déjà répondu.** ✉️ To Reply est retiré dès que le dernier message du fil vient d'Alexis. Le programme le vérifie à chaque passage, sans appeler Jev : une seule liste des messages envoyés par Alexis lui dit dans quels fils il a écrit, et seuls ces fils sont lus (lire un fil coûte cher en quota Gmail).
+5. **Protections.** 🗑️ Deletable n'est jamais posé si le mail a aussi 💳 Payments, 📄 Official Documents, 🎟️ Tickets & Bookings ou 👨‍👩‍👧 Family & Friends. ✉️ To Reply ne protège pas : un mail qui demande une action (se connecter, cliquer sur un bouton) porte les deux, et Alexis le supprime une fois l'action faite. Le programme ne peut pas savoir si l'action est faite.
+6. **Déjà répondu, ou trop vieux.** ✉️ To Reply n'est jamais posé sur un mail reçu il y a plus de 14 jours (`reply_max_age_days`) au moment où il serait posé. Posé sur un mail récent, il reste ensuite quel que soit l'âge du mail. `mailsort labels clear-to-reply --confirm` retire d'un coup tous les ✉️ To Reply posés par le programme (pas ceux posés à la main), sans compter de correction ; ils reviennent seulement sur les mails de moins de 14 jours. ✉️ To Reply est aussi retiré dès que le dernier message du fil vient d'Alexis. Le programme le vérifie à chaque passage, sans appeler Jev : une seule liste des messages envoyés par Alexis lui dit dans quels fils il a écrit, et seuls ces fils sont lus (lire un fil coûte cher en quota Gmail).
 7. **Zone de doute.** Un type incertain (ni 0,60, ni deux types à 0,80) ou une question oui/non entre 0,50 et son seuil est un doute : le label n'est pas posé. Le doute est enregistré dans la base, écrit dans le journal et affiché par `mailsort explain`, mais il n'envoie pas en 🤔 To Review.
 8. **Mail sans repère.** 🤔 To Review est posé uniquement si le mail ne reçoit ni type, ni domaine, ni 🗑️ Deletable.
 
@@ -117,7 +117,6 @@ Jev donne une probabilité entre 0 et 1 pour chaque label ; le code décide ensu
 - le second passage suit la même condition que le type principal : il n'est demandé que si le gagnant est posé (0,60, ou deux types à 0,80) ;
 - le type secondaire ne crée jamais de doute : sous 0,70, il est simplement ignoré ;
 - un doute sur un label bloqué par une protection, ou sur ✉️ To Reply alors qu'Alexis a déjà répondu, n'en est pas un ;
-- une fois ✉️ To Reply retiré par la règle 6, il ne protège plus de 🗑️ Deletable ;
 - les corrections manuelles passent avant les protections : un label posé à la main n'est jamais retiré par une protection, et il protège comme un label posé par le programme ;
 - ✉️ To Reply ne compte pas comme repère pour la règle 8 ;
 - retirer à la main 🤔 To Review le verrouille « absent » : il n'est plus jamais reposé sur ce mail.
@@ -142,6 +141,7 @@ settings:
   yes_no_min_by_family:      # seuil d'une famille, à la place de yes_no_min
     domain: 0.70
   doubt_min: 0.50            # entre doubt_min et le seuil : doute noté, label non posé
+  reply_max_age_days: 14     # ✉️ To Reply jamais posé sur un mail plus vieux (au moment de le poser)
   parents:                   # label parent Gmail de chaque famille
     type: 01-Types
     domain: 03-Domains

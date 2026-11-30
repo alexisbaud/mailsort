@@ -119,7 +119,6 @@ def test_repo_labels_file_is_valid():
         "official_documents",
         "tickets_bookings",
         "family_friends",
-        "to_reply",
     }
 
 

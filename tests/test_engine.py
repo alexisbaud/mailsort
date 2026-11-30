@@ -4,7 +4,7 @@ Types : payments, deliveries, tickets_bookings, official_documents, accounts_sec
 newsletters, marketing, support, subscriptions_services. Paires interdites : payments/deliveries,
 newsletters/marketing (subscriptions_services et payments peuvent aller ensemble).
 Seuils oui/non : domaines 0.70, deletable 0.55, to_reply 0.80 ; zone de doute à partir de 0.50.
-Protègent de deletable : payments, tickets_bookings, official_documents, family_friends, to_reply.
+Protègent de deletable : payments, tickets_bookings, official_documents, family_friends.
 """
 
 from pathlib import Path
@@ -281,14 +281,20 @@ def test_label_specific_threshold(tmp_path):
         (primary(tickets_bookings=0.9), yes_no(deletable=0.95)),
         (primary(official_documents=0.9), yes_no(deletable=0.95)),
         (primary(), yes_no(family_friends=0.9, deletable=0.95)),
-        (primary(marketing=0.9), yes_no(to_reply=0.9, deletable=0.95)),
     ],
-    ids=["payments", "tickets", "official", "family", "to_reply"],
+    ids=["payments", "tickets", "official", "family"],
 )
 def test_protections_block_deletable(prim, yn):
     d = run(prim, yn)
     assert "deletable" not in d.labels
     assert d.blocked == {"deletable"}
+
+
+def test_to_reply_and_deletable_together():
+    """Une action à faire (se connecter, cliquer) : supprimable une fois faite."""
+    d = run(primary(accounts_security=0.9), yes_no(to_reply=0.9, deletable=0.6))
+    assert d.labels == {"accounts_security", "to_reply", "deletable"}
+    assert d.blocked == frozenset()
 
 
 def test_deletable_without_protection():
