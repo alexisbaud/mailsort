@@ -4,8 +4,14 @@ Elle garde, pour chaque message : les réponses de Jev (probabilités et emprein
 les labels posés par le programme, l'empreinte des règles utilisée, les verrous et les
 corrections manuelles. Elle garde aussi le lien entre chaque label du fichier et son label Gmail.
 
-Confidentialité : **aucun texte de mail** n'y est stocké (ni corps, ni objet, ni expéditeur),
-seulement des identifiants Gmail, des probabilités et des labels.
+Confidentialité : pour les mails non corrigés, **aucun texte** n'y est stocké (ni corps, ni objet,
+ni expéditeur), seulement des identifiants Gmail, des probabilités et des labels. Pour un mail
+corrigé à la main, le texte nettoyé (celui envoyé à Jev) est gardé, compressé, avec la
+correction (v2.1, correction 6) : il sert à réévaluer le mail quand il a disparu de Gmail.
+
+Avant chaque changement de structure, la base est sauvegardée dans `backups/` (nommée d'après la
+version de structure qu'elle avait), pour qu'un retour à la version précédente du programme
+retrouve une base qu'il sait lire.
 
 Les méthodes d'écriture ne valident rien elles-mêmes : on les regroupe dans
 `with db.transaction():`, qui valide tout ou annule tout.
@@ -15,6 +21,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import zlib
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -22,9 +29,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
+from mailsort.backup import backup_database
 from mailsort.config import SECONDARY_TYPE_QUESTION, TYPE_QUESTION
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _MIGRATIONS: dict[int, str] = {
     1: """
@@ -115,10 +123,46 @@ _MIGRATIONS: dict[int, str] = {
     -- vient de lui, et non d'une correction manuelle.
     ALTER TABLE messages ADD COLUMN sync_pending INTEGER NOT NULL DEFAULT 0;
     """,
+    3: """
+    -- Corrections pensées pour l'apprentissage (spec v2) : elles survivent à leur mail (plus de
+    -- clé étrangère vers messages) et gardent tout ce qui servira aux calculs.
+    CREATE TABLE corrections_v3 (
+        id                   INTEGER PRIMARY KEY,
+        message_id           TEXT NOT NULL,
+        label_id             TEXT NOT NULL,
+        action               TEXT NOT NULL CHECK (action IN ('added', 'removed')),
+        source               TEXT NOT NULL DEFAULT 'gmail'
+                             CHECK (source IN ('gmail', 'trash')),
+        probability          REAL,                  -- note de Jev au moment de la correction
+        question_fingerprint TEXT,
+        rule                 TEXT                   -- règle qui a posé le label (NULL : inconnue)
+                             CHECK (rule IN ('direct', 'pair', 'secondary', 'manual')),
+        types_fingerprint    TEXT,                  -- version du profil de types utilisée
+        clean_text           BLOB,                  -- texte nettoyé envoyé à Jev, compressé (zlib)
+        corrected_at         TEXT NOT NULL,
+        cancelled_at         TEXT,                  -- geste annulé, ou mail sorti de la corbeille
+        quarantined_at       TEXT                   -- corrections en masse (v2.1, correction 10)
+    );
+    INSERT INTO corrections_v3 (id, message_id, label_id, action, source, probability,
+                                question_fingerprint, rule, corrected_at)
+        SELECT id, message_id, label_id, action, 'gmail', probability, question_fingerprint,
+               CASE action WHEN 'added' THEN 'manual' END, corrected_at
+        FROM corrections;
+    DROP TABLE corrections;
+    ALTER TABLE corrections_v3 RENAME TO corrections;
+    CREATE INDEX corrections_label ON corrections (label_id);
+    CREATE INDEX corrections_message ON corrections (message_id);
+
+    -- Règle qui a posé chaque label (direct, pair, secondary) : un retrait par Alexis devient
+    -- un refus de cette règle. NULL pour les labels posés avant la version 3.
+    ALTER TABLE applied_labels ADD COLUMN rule TEXT;
+    """,
 }
 
 Status = Literal["pending", "done", "error"]
 CorrectionAction = Literal["added", "removed"]
+CorrectionSource = Literal["gmail", "trash"]
+CorrectionRule = Literal["direct", "pair", "secondary", "manual"]
 
 
 def _now() -> str:
@@ -155,6 +199,12 @@ class Correction:
     probability: float | None
     question_fingerprint: str | None
     corrected_at: str
+    source: CorrectionSource = "gmail"
+    rule: CorrectionRule | None = None
+    types_fingerprint: str | None = None
+    has_text: bool = False
+    cancelled_at: str | None = None
+    quarantined_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -182,6 +232,11 @@ class Database:
             connection.execute("PRAGMA journal_mode = WAL")
         connection.autocommit = False
         db = cls(connection)
+        version = db.schema_version
+        if str(path) != ":memory:" and 0 < version < SCHEMA_VERSION:
+            # Avant de changer la structure : une copie que la version en place sait lire. Si
+            # elle échoue (BackupError), la base n'est pas touchée.
+            backup_database(Path(path), tag=f"schema{version}")
         db._migrate()
         return db
 
@@ -435,22 +490,53 @@ class Database:
         *,
         probability: float | None,
         question_fingerprint: str | None,
-    ) -> None:
-        self._conn.execute(
-            "INSERT INTO corrections (message_id, label_id, action, probability,"
-            " question_fingerprint, corrected_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (message_id, label_id, action, probability, question_fingerprint, _now()),
+        source: CorrectionSource = "gmail",
+        rule: CorrectionRule | None = None,
+        types_fingerprint: str | None = None,
+        clean_text: str | None = None,
+    ) -> int:
+        """Enregistre une correction ; renvoie son identifiant. `clean_text` est compressé."""
+        cursor = self._conn.execute(
+            "INSERT INTO corrections (message_id, label_id, action, source, probability,"
+            " question_fingerprint, rule, types_fingerprint, clean_text, corrected_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                message_id,
+                label_id,
+                action,
+                source,
+                probability,
+                question_fingerprint,
+                rule if action == "removed" else "manual",
+                types_fingerprint,
+                _compress(clean_text),
+                _now(),
+            ),
         )
+        return int(cursor.lastrowid or 0)
+
+    def correction_text(self, correction_id: int) -> str | None:
+        """Texte nettoyé gardé avec une correction, décompressé."""
+        row = self._conn.execute(
+            "SELECT clean_text FROM corrections WHERE id = ?", (correction_id,)
+        ).fetchone()
+        return _decompress(row[0]) if row else None
 
     def corrections_by_label(self) -> dict[str, list[Correction]]:
-        """Corrections groupées par label, les plus récentes d'abord."""
+        """Corrections en vigueur (ni annulées, ni en quarantaine), groupées par label, les plus
+        récentes d'abord."""
         rows = self._conn.execute(
             "SELECT message_id, label_id, action, probability, question_fingerprint,"
-            " corrected_at FROM corrections ORDER BY label_id, corrected_at DESC, id DESC"
+            " corrected_at, source, rule, types_fingerprint,"
+            " clean_text IS NOT NULL AS has_text, cancelled_at, quarantined_at"
+            " FROM corrections WHERE cancelled_at IS NULL AND quarantined_at IS NULL"
+            " ORDER BY label_id, corrected_at DESC, id DESC"
         )
         grouped: dict[str, list[Correction]] = {}
         for row in rows:
-            grouped.setdefault(row["label_id"], []).append(Correction(**dict(row)))
+            data = dict(row)
+            data["has_text"] = bool(data["has_text"])
+            grouped.setdefault(row["label_id"], []).append(Correction(**data))
         return grouped
 
     # ------------------------------------------------------------ labels Gmail
@@ -515,6 +601,14 @@ def _message(row: sqlite3.Row) -> MessageRecord:
     data = dict(row)
     data["review_reasons"] = tuple(json.loads(data["review_reasons"]))
     return MessageRecord(**data)
+
+
+def _compress(text: str | None) -> bytes | None:
+    return None if text is None else zlib.compress(text.encode("utf-8"), 9)
+
+
+def _decompress(blob: bytes | None) -> str | None:
+    return None if blob is None else zlib.decompress(blob).decode("utf-8")
 
 
 def _split_sql(script: str) -> list[str]:

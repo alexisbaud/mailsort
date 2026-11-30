@@ -17,6 +17,7 @@ import typer
 from dotenv import find_dotenv, load_dotenv
 
 from mailsort import __version__, gmail, jev
+from mailsort.backup import DEFAULT_KEEP, BackupError, backup_database
 from mailsort.clean import (
     CHARS_PER_TOKEN,
     attachment_names,
@@ -72,6 +73,11 @@ app = typer.Typer(
 )
 labels_app = typer.Typer(help="Gestion des labels Gmail.", no_args_is_help=True)
 app.add_typer(labels_app, name="labels")
+db_app = typer.Typer(help="Base de données : sauvegarde.", no_args_is_help=True)
+app.add_typer(db_app, name="db")
+
+EXIT_STORAGE = 3
+"""Code de sortie : base illisible, disque plein ou sauvegarde impossible (spec v2.1)."""
 
 
 def _fail(message: str, *, code: int = 1) -> None:
@@ -340,7 +346,7 @@ def _real_run(
         _fail(str(exc))
     except (typer.Exit, typer.Abort, KeyboardInterrupt):
         raise
-    except sqlite3.DatabaseError as exc:
+    except (sqlite3.DatabaseError, BackupError) as exc:
         _storage_error(monitor, exc)
     except OSError as exc:
         if exc.errno != errno.ENOSPC:
@@ -987,3 +993,30 @@ def labels_delete(
             _fail(str(exc))
     log.info("Label supprimé de Gmail : %s (%s)", link.name, label_id)
     typer.echo(f"Label « {link.name} » supprimé de Gmail.")
+
+
+@db_app.command("backup")
+def db_backup(
+    keep: Annotated[
+        int, typer.Option("--keep", min=1, help="Nombre de sauvegardes gardées.")
+    ] = DEFAULT_KEEP,
+) -> None:
+    """Sauvegarde la base à chaud dans backups/ (lancée avant chaque déploiement).
+
+    Ne prend pas le verrou et ne modifie jamais la base : elle marche pendant un passage, et
+    même sur une base d'une version plus récente du programme."""
+    setup_logging()
+    db_path = _db_path()
+    try:
+        result = backup_database(db_path, keep=keep)
+    except BackupError as exc:
+        log.error("Sauvegarde de la base impossible : %s", exc)
+        _fail(f"Sauvegarde impossible : {exc}", code=EXIT_STORAGE)
+        return
+    if result is None:
+        typer.echo(f"Aucune base ({db_path}) : rien à sauvegarder.")
+        return
+    typer.echo(
+        f"Sauvegarde vérifiée : {result.path} ({result.size / 1_000_000:.1f} Mo). "
+        f"{keep} gardées au plus."
+    )

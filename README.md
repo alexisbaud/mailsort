@@ -110,6 +110,22 @@ d'affilée, et immédiatement (code 1) si l'accès Gmail ou Jev est refusé.
 | `mailsort eval [--compare "Label Gmail=id"]` | Compare le classement à un label Gmail existant, sans rien modifier |
 | `mailsort corrections` | Liste tes corrections par label, avec la probabilité donnée par Jev |
 | `mailsort labels delete <id> --confirm` | Supprime de Gmail un label retiré de `labels.yaml` |
+| `mailsort db backup [--keep N]` | Sauvegarde la base à chaud dans `backups/`, à côté d'elle (10 gardées) |
+
+## Sauvegardes de la base
+
+- **Avant chaque déploiement** : `vps-deploy` lance le service `migrate` de `deploy/compose.yml`,
+  qui fait seulement `mailsort db backup`. La copie est faite à chaud (elle marche pendant un
+  passage, sans prendre le verrou), vérifiée (`PRAGMA integrity_check`), rangée dans
+  `/srv/mailsort/data/backups/` (droits 600) ; les 10 plus récentes sont gardées. Si elle
+  échoue (code de sortie 3), la nouvelle version n'est pas adoptée.
+- **Avant un changement de structure** : au premier passage d'une nouvelle version qui change la
+  structure de la base, une sauvegarde nommée d'après l'ancienne structure
+  (`mailsort-<date>-schema2.db`) est faite d'abord. Si elle échoue, la base n'est pas touchée.
+- La sauvegarde ouvre la base en lecture seule et ne lit pas sa structure : elle marche aussi
+  sur une base d'une version plus récente du programme, ce qui permet de revenir en arrière.
+- Les sauvegardes contiennent les mêmes données que la base : elles restent sur le VPS, à côté
+  d'elle.
 
 ## Image Docker (pour le VPS)
 

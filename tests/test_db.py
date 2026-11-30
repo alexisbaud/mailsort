@@ -56,7 +56,8 @@ def test_foreign_keys_enforced(db):
 
 
 def test_no_mail_text_is_stored(db):
-    """Garantie de confidentialité : aucune colonne ne peut contenir le texte d'un mail."""
+    """Garantie de confidentialité : seul le texte nettoyé d'un mail corrigé est gardé
+    (`corrections.clean_text`, v2.1 correction 6) ; aucune autre colonne ne peut en contenir."""
     forbidden = {"body", "text", "content", "subject", "snippet", "sender", "from", "html"}
     tables = [
         row[0] for row in db._conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -64,6 +65,9 @@ def test_no_mail_text_is_stored(db):
     for table in tables:
         columns = {row[1] for row in db._conn.execute(f"PRAGMA table_info({table})")}
         assert not columns & forbidden, (table, columns & forbidden)
+        text_columns = {c for c in columns if "text" in c}
+        if table != "corrections":
+            assert not text_columns, (table, text_columns)
 
 
 # ---------------------------------------------------------------- transactions
@@ -113,7 +117,8 @@ def test_message_ids_sorted_newest_first_and_filtered(db):
     assert db.get_message("mid").last_error == "Jev indisponible"
 
 
-def test_forget_message_cascades(db):
+def test_forget_message_cascades_but_keeps_corrections(db):
+    """Une correction survit à son mail (spec v2) : seules les données du mail disparaissent."""
     add(db)
     with db.transaction():
         db.save_answer("m1", "housing", "fp", {"yes": 0.9})
@@ -125,7 +130,8 @@ def test_forget_message_cascades(db):
     assert db.answers("m1") == {}
     assert db.applied_labels("m1") == set()
     assert db.locks("m1") == {}
-    assert db.corrections_by_label() == {}
+    (kept,) = db.corrections_by_label()["work"]
+    assert kept.message_id == "m1" and kept.probability == 0.2
 
 
 # -------------------------------------------------------------------- réponses

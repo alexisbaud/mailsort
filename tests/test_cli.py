@@ -5,7 +5,16 @@ from mailsort.cli import app
 
 runner = CliRunner()
 
-EXPECTED_COMMANDS = ["auth", "run", "resort", "eval", "explain", "corrections", "labels"]
+EXPECTED_COMMANDS = [
+    "auth",
+    "run",
+    "resort",
+    "eval",
+    "explain",
+    "corrections",
+    "labels",
+    "db",
+]
 
 
 def test_help_lists_all_commands():

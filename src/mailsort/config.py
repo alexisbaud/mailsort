@@ -42,10 +42,11 @@ Probability = Annotated[float, Field(ge=0, le=1)]
 class ConfigError(Exception):
     """`labels.yaml` est illisible ou invalide."""
 
-    def __init__(self, errors: list[str]):
+    def __init__(self, errors: list[str], path: str | Path | None = None):
         self.errors = errors
+        name = path if path is not None else "labels.yaml"
         details = "\n".join(f"  - {e}" for e in errors)
-        super().__init__(f"labels.yaml invalide ({len(errors)} erreur(s)) :\n{details}")
+        super().__init__(f"{name} invalide ({len(errors)} erreur(s)) :\n{details}")
 
 
 def _normalize_text(value: str) -> str:
@@ -98,6 +99,24 @@ class Settings(_Strict):
     visibility: dict[Family, Visibility]
 
 
+class Limits(_Strict):
+    """Plafonds de coût et de volume (spec v2.1, correction 7). Les réglages de Claude ne
+    servent qu'avec l'apprentissage (spec v2)."""
+
+    jev_mails_per_pass: int = Field(2000, ge=1)
+    """Mails envoyés à Jev par passage ; au-delà, le reste attend le passage suivant."""
+    jev_monthly_budget_usd: float = Field(5, ge=0)
+    """Budget Jev du mois calendaire (heure de Paris), pour le travail de fond."""
+    new_mails_hard_cap_multiplier: float = Field(3, ge=1)
+    """Les nouveaux mails ne s'arrêtent qu'à ce multiple du budget Jev."""
+    claude_monthly_budget_usd: float = Field(10, ge=0)
+    claude_dossier_max_mails: int = Field(40, ge=1)
+    claude_dossier_max_tokens_per_mail: int = Field(1500, ge=1)
+    corrections_max_mb: float = Field(50, gt=0)
+    """Place prise par les corrections, texte compris, au-delà de laquelle les plus anciennes
+    qui ne servent plus sont supprimées."""
+
+
 class Label(_Strict):
     id: str = Field(pattern=r"^[a-z][a-z0-9_]*$")
     name: str = Field(min_length=1)
@@ -128,6 +147,7 @@ class Label(_Strict):
 
 class Config(_Strict):
     settings: Settings
+    limits: Limits = Field(default_factory=Limits)
     labels: tuple[Label, ...]
 
     # ------------------------------------------------------------------ accès
@@ -302,8 +322,34 @@ def _hash(payload: Any) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
-def _format_validation_error(error: ValidationError, raw: Any) -> list[str]:
-    """Traduit les erreurs Pydantic en lignes lisibles, en nommant le label concerné."""
+def _line_of(node: yaml.Node | None, loc: list[Any]) -> int | None:
+    """Ligne (à partir de 1) de l'élément du YAML désigné par `loc`, ou de son parent le plus
+    proche qui existe (pour un champ manquant)."""
+    if node is None:
+        return None
+    line = node.start_mark.line
+    for part in loc:
+        child = None
+        if isinstance(node, yaml.MappingNode):
+            pair = next(((k, v) for k, v in node.value if k.value == str(part)), None)
+            if pair is not None:
+                child, line = pair[1], pair[0].start_mark.line  # ligne de la clé
+        elif (
+            isinstance(node, yaml.SequenceNode) and isinstance(part, int) and part < len(node.value)
+        ):
+            child = node.value[part]
+            line = child.start_mark.line
+        if child is None:
+            break
+        node = child
+    return line + 1
+
+
+def _format_validation_error(
+    error: ValidationError, raw: Any, tree: yaml.Node | None = None
+) -> list[str]:
+    """Traduit les erreurs Pydantic en lignes lisibles, en nommant le label concerné et la
+    ligne du fichier."""
     lines = []
     for item in error.errors():
         loc = list(item["loc"])
@@ -319,7 +365,9 @@ def _format_validation_error(error: ValidationError, raw: Any) -> list[str]:
             where = f"{head}.{rest}" if rest else head
         else:
             where = ".".join(str(part) for part in loc) or "fichier"
-        lines.append(f"{where} : {item['msg']}")
+        line = _line_of(tree, loc)
+        suffix = f" (ligne {line})" if line is not None else ""
+        lines.append(f"{where} : {item['msg']}{suffix}")
     return lines
 
 
@@ -327,21 +375,23 @@ def load_config(path: str | Path) -> Config:
     """Lit et valide `labels.yaml`. Lève `ConfigError` avec toutes les erreurs trouvées."""
     path = Path(path)
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        raw = yaml.safe_load(text)
+        tree = yaml.compose(text)
     except FileNotFoundError as exc:
-        raise ConfigError([f"fichier introuvable : {path}"]) from exc
+        raise ConfigError([f"fichier introuvable : {path}"], path) from exc
     except yaml.YAMLError as exc:
-        raise ConfigError([f"YAML illisible : {exc}"]) from exc
+        raise ConfigError([f"YAML illisible : {exc}"], path) from exc
 
     if not isinstance(raw, dict):
-        raise ConfigError(["le fichier doit contenir les clés « settings » et « labels »"])
+        raise ConfigError(["le fichier doit contenir les clés « settings » et « labels »"], path)
 
     try:
         config = Config.model_validate(raw)
     except ValidationError as exc:
-        raise ConfigError(_format_validation_error(exc, raw)) from exc
+        raise ConfigError(_format_validation_error(exc, raw, tree), path) from exc
 
     errors = config.consistency_errors()
     if errors:
-        raise ConfigError(errors)
+        raise ConfigError(errors, path)
     return config
