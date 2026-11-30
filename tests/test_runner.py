@@ -42,8 +42,18 @@ SCRIPTS = {
 }
 
 
+MAIL_DATE = 1795512600000
+"""Date Gmail (ms) des mails de test (`gmail_message`)."""
+
+
 def thread(*labels: str) -> dict:
-    return {"messages": [{"labelIds": [lb], "internalDate": str(i)} for i, lb in enumerate(labels)]}
+    """Fil dont le premier message est le mail lui-même ; les suivants viennent après."""
+    return {
+        "messages": [
+            {"labelIds": [lb], "internalDate": str(MAIL_DATE + 1000 * i)}
+            for i, lb in enumerate(labels)
+        ]
+    }
 
 
 def mailbox(**kwargs) -> FakeGmailService:
@@ -120,7 +130,7 @@ def test_first_run_creates_labels_and_applies_them(db):
     assert report.review_only == 1
     assert db.applied_labels("m1") == {"payments", "banking"}
     assert db.get_message("m1").status == "done"
-    assert not db.get_message("m1").sync_pending
+    assert db.pending_intents() == {}
 
 
 def test_second_run_changes_nothing_and_does_not_call_jev(db):
@@ -365,14 +375,15 @@ def test_interrupted_write_is_finished_without_false_correction(db):
     service.modify_errors["m1"] = http_error(500, "backend error")
     _, report, _ = sort(service, db)
     assert [m for m, _ in report.errors] == ["m1"]
-    assert db.get_message("m1").sync_pending
+    assert db.pending_intents() == {"m1": [("banking", "add"), ("payments", "add")]}
     assert service.names_on("m1") == set()
 
     del service.modify_errors["m1"]
     _, report, _ = sort(service, db)
+    assert report.reconciled == 1
     assert report.corrections == []
     assert service.names_on("m1") == {PAY, BANKING}
-    assert not db.get_message("m1").sync_pending
+    assert db.pending_intents() == {}
 
 
 def test_rate_limits_are_retried(db):

@@ -1,6 +1,8 @@
 """Interface en ligne de commande de mailsort."""
 
+import csv
 import errno
+import json
 import logging
 import os
 import sqlite3
@@ -17,6 +19,8 @@ import typer
 from dotenv import find_dotenv, load_dotenv
 
 from mailsort import __version__, gmail, jev
+from mailsort.backup import DEFAULT_KEEP, BackupError, backup_database, list_backups
+from mailsort.budget import month_key, month_name
 from mailsort.clean import (
     CHARS_PER_TOKEN,
     attachment_names,
@@ -30,13 +34,23 @@ from mailsort.config import (
     TYPE_QUESTION,
     Config,
     ConfigError,
+    Limits,
     load_config,
 )
 from mailsort.db import Database
 from mailsort.engine import NONE_OPTION
 from mailsort.evaluate import DEFAULT_PAIRS, Evaluation, parse_pair
 from mailsort.labelsync import PARENT_KEY, LabelSyncError
-from mailsort.monitor import Monitor, gmail_auth_lost, storage_failed
+from mailsort.monitor import (
+    Monitor,
+    config_invalid,
+    gmail_auth_lost,
+    jev_auth_refused,
+    jev_budget,
+    jev_down,
+    jev_hard_cap,
+    storage_failed,
+)
 from mailsort.prepare import MailSummary, summarize, summarize_message
 from mailsort.runtime import AlreadyRunning, run_lock, setup_logging, stop_on_sigterm
 from mailsort.sorter import (
@@ -50,6 +64,7 @@ from mailsort.sorter import (
     mail_notes,
     note_title,
     notes_summary,
+    preview_sync,
     write_rows_csv,
 )
 
@@ -72,6 +87,25 @@ app = typer.Typer(
 )
 labels_app = typer.Typer(help="Gestion des labels Gmail.", no_args_is_help=True)
 app.add_typer(labels_app, name="labels")
+db_app = typer.Typer(help="Base de données : sauvegarde.", no_args_is_help=True)
+app.add_typer(db_app, name="db")
+
+# Codes de sortie d'un passage (spec v2.1, « Brancher mailsort à la surveillance du VPS ») :
+# 0 réussi ; le gardien du VPS voit tout code non nul, même si l'alerte n'a pas pu partir.
+EXIT_ACCESS = 1
+"""Accès refusé, par Gmail ou par Jev."""
+EXIT_INTERRUPTED = 2
+"""Passage interrompu : arrêt demandé, Gmail indisponible ou quota du jour épuisé."""
+EXIT_STORAGE = 3
+"""Base illisible, disque plein ou sauvegarde impossible."""
+EXIT_CONFIG = 4
+"""Configuration inutilisable, sans configuration de secours."""
+
+LAST_GOOD_CONFIG = "labels.last-good.yaml"
+"""Copie de la dernière configuration valide, à côté de la base (v2.1)."""
+
+JEV_DOWN_AFTER_PASSES = 3
+"""Passages d'affilée avec des échecs de Jev et aucun appel réussi avant l'alerte `jev-down`."""
 
 
 def _fail(message: str, *, code: int = 1) -> None:
@@ -113,12 +147,27 @@ def _progress(length: int, label: str) -> Iterator[Callable[[], None]]:
         yield lambda: bar.update(1)
 
 
-def _jev_client() -> jev.JevClient:
+def _jev_client(monitor: Monitor | None = None) -> jev.JevClient:
     try:
         return jev.JevClient.from_env()
     except jev.JevError as exc:
+        if monitor is not None and isinstance(exc, jev.JevAuthError):
+            jev_auth_refused(monitor, str(exc))
         _abort(str(exc))
         raise  # pour le typage : _abort lève toujours
+
+
+def _note_state(key: str, value: dict[str, object]) -> None:
+    """Garde un état en base pour `mailsort status`, sans jamais faire échouer la commande."""
+    try:
+        with Database.open(_db_path()) as db, db.transaction():
+            db.set_state(key, json.dumps(value, ensure_ascii=False))
+    except Exception as exc:  # noqa: BLE001 — simple information pour `status`
+        log.warning("État « %s » non enregistré : %s", key, exc)
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def _load_config(path: Path) -> Config:
@@ -197,6 +246,7 @@ def _connect_gmail(
     except gmail.GmailError as exc:
         if monitor is not None and isinstance(exc, gmail.GmailAuthError):
             gmail_auth_lost(monitor, str(exc))
+            _note_state("gmail_access", {"ok": False, "at": _now_iso(), "error": str(exc)})
         _abort(str(exc))
         raise  # pour le typage : _abort lève toujours
 
@@ -267,11 +317,11 @@ def run(
     config: ConfigPath = Path("labels.yaml"),
 ) -> None:
     """Passage de tri : nouveaux mails, labels modifiés et corrections manuelles."""
-    cfg = _load_config(config)
     if dry_run:
+        cfg = _load_config(config)
         _dry_run(cfg, query, None if all_ else (limit or DRY_RUN_DEFAULT_LIMIT), yes, review)
         return
-    _real_run(cfg, query, None if all_ else limit, yes, force=False, report_csv=report_csv)
+    _real_run(config, query, None if all_ else limit, yes, force=False, report_csv=report_csv)
 
 
 def _dry_run(cfg: Config, query: str, limit: int | None, yes: bool, review: bool) -> None:
@@ -294,6 +344,10 @@ def _dry_run(cfg: Config, query: str, limit: int | None, yes: bool, review: bool
                 _confirm_cost(to_ask, yes)
                 with _progress(len(messages), "Classement") as advance:
                     report = dry.run(messages, progress=advance)
+                typer.echo("Aperçu de la synchronisation (rien n'est écrit)…")
+                sync = preview_sync(
+                    box, client, db, cfg, query, limit, user_addresses=_user_addresses()
+                )
             except (gmail.GmailError, jev.JevError) as exc:
                 _fail(str(exc))
     except AlreadyRunning as exc:
@@ -306,10 +360,127 @@ def _dry_run(cfg: Config, query: str, limit: int | None, yes: bool, review: bool
     _print_dry_run(cfg, report)
     _print_notes_summary(cfg, dry.rows)
     typer.echo(f"\nDétail par mail : {csv_path}")
+    _print_sync_preview(cfg, sync, box, csv_path.with_name(f"sync-{csv_path.name}"))
+
+
+def _print_sync_preview(cfg: Config, report: RunReport, box: gmail.Gmail, path: Path) -> None:
+    """Ce que le vrai passage ferait de la synchronisation, et le détail des corrections."""
+    names = {label.id: label.name for label in cfg.labels}
+    sync = report.sync
+    typer.echo("\nSynchronisation : ce que le vrai passage ferait")
+    if sync is not None:
+        if sync.created:
+            typer.echo(f"  Labels à créer : {', '.join(sync.created)}")
+        for old, new in sync.renamed:
+            typer.echo(f"  Label à renommer : {old} → {new}")
+        for label_id in sync.recreated:
+            typer.echo(
+                f"  Label supprimé dans Gmail, à recréer et reposer sur "
+                f"{report.reposted.get(label_id, 0)} mail(s) : {names.get(label_id, label_id)}"
+            )
+    typer.echo(f"  Écritures interrompues à remettre d'accord : {report.reconciled}")
+    added = sum(1 for _, _, action in report.corrections if action == "added")
+    typer.echo(
+        f"  Corrections repérées : {len(report.corrections)} ({added} ajout(s), "
+        f"{len(report.corrections) - added} retrait(s))"
+    )
+    typer.echo(f"  Gestes annulés : {len(report.cancelled)}")
+    typer.echo(f"  ✉️ To Reply à retirer, tu as répondu : {report.answered}")
+    typer.echo(f"  Mails de tes adresses, jamais triés : {report.own}")
+    typer.echo(
+        f"  Mails que le passage modifierait : {report.changed} "
+        f"(+{sum(report.added.values())} / -{sum(report.removed.values())} labels)"
+    )
+    for reason, count in sorted(report.deferred.items()):
+        typer.echo(f"  Laissés pour plus tard ({reason}) : {count}")
+    if not report.corrections and not report.cancelled:
+        return
+    rows = []
+    for message_id, label_id, action in report.corrections:
+        rows.append((message_id, label_id, "ajouté" if action == "added" else "retiré"))
+    for message_id, label_id in report.cancelled:
+        rows.append((message_id, label_id, "geste annulé"))
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["message_id", "date", "from", "subject", "label", "geste"])
+        for index, (message_id, label_id, gesture) in enumerate(rows):
+            try:
+                headers = box.get_headers(message_id, ["From", "Subject", "Date"])
+            except gmail.GmailError:
+                headers = None
+            values = [
+                str(headers.get(h) or "") if headers else "" for h in ("Date", "From", "Subject")
+            ]
+            writer.writerow([message_id, *values, names.get(label_id, label_id), gesture])
+            if index < 30:
+                typer.echo(
+                    f"    {gesture:<12} {names.get(label_id, label_id):<26} "
+                    f"{values[1][:28]:<28} {values[2][:50]}"
+                )
+    if len(rows) > 30:
+        typer.echo(f"    … et {len(rows) - 30} autre(s)")
+    typer.echo(f"  Détail des corrections : {path}")
+
+
+OPEN_ALERTS_STATE = "monitor_open"
+"""Alertes envoyées par un passage et pas encore résolues (pour ne résoudre que celles-là)."""
+
+
+def _open_alerts(db: Database) -> set[str]:
+    return set(json.loads(db.get_state(OPEN_ALERTS_STATE) or "[]"))
+
+
+def _mark_alert_open(key: str) -> None:
+    """Note une alerte envoyée hors d'un passage (base pas encore ouverte)."""
+    try:
+        with Database.open(_db_path()) as db, db.transaction():
+            db.set_state(OPEN_ALERTS_STATE, json.dumps(sorted(_open_alerts(db) | {key})))
+    except Exception as exc:  # noqa: BLE001 — la surveillance ne fait jamais échouer
+        log.warning("Alerte « %s » non notée en base : %s", key, exc)
+
+
+def _run_config(path: Path, monitor: Monitor) -> tuple[Config, bool]:
+    """Configuration d'un vrai passage. Chaque chargement réussi en garde une copie à côté de la
+    base ; si le fichier ne se charge plus, le passage repart de cette copie (si elle reste
+    valide pour cette version du programme), avec l'alerte `config`. Sans copie utilisable,
+    le passage s'arrête avec le code 4. Renvoie la configuration, et vrai si c'est la copie."""
+    last_good = _db_path().parent / LAST_GOOD_CONFIG
+    try:
+        cfg = load_config(path)
+    except ConfigError as exc:
+        log.error("%s", exc)
+        typer.echo(str(exc), err=True)
+        try:
+            cfg = load_config(last_good)
+        except ConfigError:
+            config_invalid(monitor, str(path), exc.errors, fallback=False)
+            _mark_alert_open("config")
+            log.error(
+                "Aucune configuration de secours utilisable (%s) : passage arrêté.", last_good
+            )
+            _fail(
+                f"Aucune configuration de secours utilisable ({last_good}) : passage arrêté.",
+                code=EXIT_CONFIG,
+            )
+            raise
+        config_invalid(monitor, str(path), exc.errors, fallback=True)
+        log.warning("Passage avec la dernière configuration valide (%s).", last_good)
+        typer.echo(f"Passage avec la dernière configuration valide ({last_good}).", err=True)
+        return cfg, True
+    try:
+        text = path.read_text(encoding="utf-8")
+        if not last_good.exists() or last_good.read_text(encoding="utf-8") != text:
+            last_good.parent.mkdir(parents=True, exist_ok=True)
+            tmp = last_good.with_name(f".{last_good.name}.tmp")
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, last_good)
+    except OSError as exc:
+        log.warning("Copie de la configuration valide impossible : %s", exc)
+    return cfg, False
 
 
 def _real_run(
-    cfg: Config,
+    config_path: Path,
     query: str,
     limit: int | None,
     yes: bool,
@@ -319,28 +490,34 @@ def _real_run(
 ) -> None:
     """Vrai passage (ou retri forcé) : verrou, journal, labels posés dans Gmail, bilan.
 
-    Surveillance du VPS : les erreurs d'accès et de stockage sont signalées par le dossier de
-    dépôt ; un vrai passage réussi (pas un retri forcé) envoie son battement."""
+    Surveillance du VPS : les erreurs sont signalées par le dossier de dépôt, et chaque échec
+    se termine par un code de sortie non nul (1 accès refusé, 2 interrompu, 3 stockage,
+    4 configuration). Un vrai passage réussi (pas un retri forcé) envoie son battement."""
     setup_logging()
     mode = "resort" if force else "run"
     db_path = _db_path()
     monitor = Monitor.from_env()
     started = time.monotonic()
+    cfg, fallback = _run_config(config_path, monitor)
     try:
         with run_lock(db_path), stop_on_sigterm():
             log.info("Début du passage (%s, requête « %s », limite %s)", mode, query, limit)
             box = _connect_gmail(authorize_if_missing=True, monitor=monitor)
-            client = _jev_client()
+            client = _jev_client(monitor)
             with client, Database.open(db_path) as db:
                 report = _run_passage(
                     box, client, db, cfg, query, limit, yes, force, report_csv, monitor=monitor
                 )
+                _after_run(db, cfg, report, monitor, config_fallback=fallback)
     except AlreadyRunning as exc:
         log.warning("%s", exc)
-        _fail(str(exc))
-    except (typer.Exit, typer.Abort, KeyboardInterrupt):
+        _fail(str(exc), code=EXIT_INTERRUPTED)
+    except (typer.Exit, typer.Abort):
         raise
-    except sqlite3.DatabaseError as exc:
+    except KeyboardInterrupt:
+        log.warning("Passage interrompu avant le tri.")
+        _fail("Passage interrompu.", code=EXIT_INTERRUPTED)
+    except (sqlite3.DatabaseError, BackupError) as exc:
         _storage_error(monitor, exc)
     except OSError as exc:
         if exc.errno != errno.ENOSPC:
@@ -351,17 +528,83 @@ def _real_run(
         log.exception("Erreur inattendue : passage arrêté")
         raise
     if report.stopped:
-        raise typer.Exit(code=2)
+        raise typer.Exit(code=EXIT_INTERRUPTED)
     if not force and monitor.enabled:
         monitor.resolve("storage")
         monitor.heartbeat(time.monotonic() - started)
 
 
+def _after_run(
+    db: Database,
+    cfg: Config,
+    report: RunReport,
+    monitor: Monitor,
+    *,
+    config_fallback: bool = False,
+) -> None:
+    """Après un passage : état pour `mailsort status`, configuration, Jev en panne, budgets du
+    mois. Une alerte n'est résolue que si un passage l'avait envoyée."""
+    opened = _open_alerts(db)
+
+    def raise_alert(key: str, send: Callable[[], None]) -> None:
+        send()
+        opened.add(key)
+
+    def resolve(key: str) -> None:
+        if key in opened:
+            monitor.resolve(key)
+            opened.discard(key)
+
+    if config_fallback:
+        opened.add("config")  # alerte déjà envoyée au chargement
+    else:
+        resolve("config")
+
+    passes = int(db.get_state("jev_failed_passes") or 0)
+    if report.jev_mails:
+        passes = 0
+        resolve("jev-down")
+    elif report.jev_failures:
+        passes += 1
+    if passes >= JEV_DOWN_AFTER_PASSES:
+        cause = report.errors[-1][1] if report.errors else "aucune réponse"
+        log.error("Jev n'a répondu à aucun appel depuis %d passages.", passes)
+        raise_alert("jev-down", lambda: jev_down(monitor, passes, cause))
+
+    spend = report.spend
+    if spend is not None:
+        limits = cfg.limits
+        month = month_name(spend.month)
+        log.info("Dépense du mois (%s) : %s", month, spend.describe(limits))
+        cap = limits.jev_monthly_budget_usd * limits.new_mails_hard_cap_multiplier
+        if spend.hard_cap_reached(limits):
+            log.error("Plafond de sécurité Jev atteint : %.2f $ sur %g $.", spend.jev, cap)
+            raise_alert("jev-hard-cap", lambda: jev_hard_cap(monitor, month, spend.jev, cap))
+        else:
+            resolve("jev-hard-cap")
+        if spend.budget_reached(limits):
+            log.warning(
+                "Budget Jev du mois atteint : travail de fond arrêté jusqu'au mois suivant."
+            )
+            raise_alert(
+                "jev-budget",
+                lambda: jev_budget(monitor, month, spend.jev, limits.jev_monthly_budget_usd),
+            )
+        else:
+            resolve("jev-budget")
+
+    with db.transaction():
+        db.set_state("gmail_access", json.dumps({"ok": True, "at": _now_iso()}))
+        db.set_state("jev_failed_passes", str(passes))
+        db.set_state(OPEN_ALERTS_STATE, json.dumps(sorted(opened)))
+
+
 def _storage_error(monitor: Monitor, exc: Exception) -> None:
-    """Base illisible ou disque plein : signalé à la surveillance, passage arrêté (code 1)."""
+    """Base illisible, disque plein ou sauvegarde impossible : signalé à la surveillance,
+    passage arrêté (code 3)."""
     log.exception("Base illisible ou disque plein : passage arrêté")
     storage_failed(monitor, str(exc))
-    _fail(f"Base illisible ou disque plein : {exc}")
+    _fail(f"Base illisible ou disque plein : {exc}", code=EXIT_STORAGE)
 
 
 def _run_passage(
@@ -390,7 +633,7 @@ def _run_passage(
         keep_rows=report_csv,
     )
     try:
-        typer.echo("Synchronisation des labels et liste des mails…")
+        typer.echo("Synchronisation des labels et photo de Gmail…")
         messages = runner.prepare(query, limit)
         _print_sync(runner.report)
         to_ask = runner.uncached_count(messages, force=force)
@@ -410,14 +653,30 @@ def _run_passage(
         with db.transaction():
             db.finish_run(run_id, runner.report.as_stats(), "interrompu")
         log.warning("Passage interrompu : le suivant reprendra là où il s'est arrêté.")
-        _fail("Passage interrompu : le suivant reprendra là où il s'est arrêté.", code=130)
+        _fail(
+            "Passage interrompu : le suivant reprendra là où il s'est arrêté.",
+            code=EXIT_INTERRUPTED,
+        )
         raise
     except (gmail.GmailError, jev.JevError) as exc:
         with db.transaction():
             db.finish_run(run_id, runner.report.as_stats(), str(exc))
-        if monitor is not None and isinstance(exc, gmail.GmailAuthError):
-            gmail_auth_lost(monitor, str(exc))
-        _abort(_stop_message(exc))
+        code = EXIT_INTERRUPTED
+        if isinstance(exc, gmail.GmailAuthError):
+            code = EXIT_ACCESS
+            if monitor is not None:
+                gmail_auth_lost(monitor, str(exc))
+            with db.transaction():
+                db.set_state(
+                    "gmail_access",
+                    json.dumps({"ok": False, "at": _now_iso(), "error": str(exc)}),
+                )
+        elif isinstance(exc, jev.JevAuthError):
+            code = EXIT_ACCESS
+            if monitor is not None:
+                jev_auth_refused(monitor, str(exc))
+        log.error("%s", _stop_message(exc))
+        _fail(_stop_message(exc), code=code)
         raise
 
     with db.transaction():
@@ -451,7 +710,14 @@ def _print_sync(report: RunReport) -> None:
     for old, new in sync.renamed:
         typer.echo(f"  Label renommé : {old} → {new}")
     for label_id in sync.recreated:
-        typer.echo(f"  Label supprimé dans Gmail, recréé : {label_id}")
+        count = report.reposted.get(label_id, 0)
+        typer.echo(
+            f"  Label supprimé dans Gmail, recréé et reposé sur {count} mail(s) : {label_id}"
+        )
+    if report.reconciled:
+        typer.echo(
+            f"  {report.reconciled} mail(s) d'un passage interrompu remis d'accord avec Gmail."
+        )
     for note in sync.color_notes:
         typer.echo(f"  {note}")
     for label_id in sync.orphans:
@@ -478,6 +744,15 @@ def _log_report(cfg: Config, report: RunReport, box: gmail.Gmail) -> None:
         len(report.corrections),
         len(report.errors),
         report.label_counts.get("to_review", 0),
+    )
+    log.info(
+        "Gestes : %d geste(s) annulé(s), %d ✉️ To Reply retiré(s) après réponse ; "
+        "%d mail(s) de tes adresses non triés ; %s mail(s) mis à la corbeille depuis le "
+        "passage précédent",
+        len(report.cancelled),
+        report.answered,
+        report.own,
+        "?" if report.trashed is None else report.trashed,
     )
     log.info("Labels ajoutés : %s", fmt(report.added))
     log.info("Labels retirés : %s", fmt(report.removed))
@@ -508,13 +783,34 @@ def _print_run(cfg: Config, report: RunReport) -> None:
         details.append(f"{report.skipped} ignorés")
     if report.corrections:
         details.append(f"{len(report.corrections)} corrections manuelles")
+    if report.cancelled:
+        details.append(f"{len(report.cancelled)} gestes annulés")
+    if report.answered:
+        details.append(f"{report.answered} ✉️ To Reply répondus")
+    if report.own:
+        details.append(f"{report.own} de tes adresses, non triés")
     if report.errors:
         details.append(f"{len(report.errors)} en erreur")
+    deferred = sum(report.deferred.values())
+    if deferred:
+        details.append(f"{deferred} laissés pour plus tard")
     typer.echo(" · ".join(details))
     typer.echo(
         f"Jev : {report.jev_calls} appel(s) · {report.input_tokens} tokens · "
         f"{jev.cost_usd(report.input_tokens):.4f} $"
     )
+    if report.spend is not None:
+        typer.echo(
+            f"Dépense de {month_name(report.spend.month)} : {report.spend.describe(cfg.limits)}"
+        )
+    reasons = {
+        "per_pass": "plafond du passage atteint",
+        "budget": "budget Jev du mois atteint (travail de fond)",
+        "hard_cap": "plafond de sécurité Jev atteint (nouveaux mails)",
+        "jev_down": "Jev ne répond plus",
+    }
+    for reason, count in sorted(report.deferred.items()):
+        typer.echo(f"{count} mail(s) laissé(s) pour plus tard : {reasons.get(reason, reason)}.")
     typer.echo(f"\n  {'Label':<28} {'présents':>8}  {'part':>7}  {'ajoutés':>7}  {'retirés':>7}")
     families = ["type", "domain", "action", "cleanup", "system"]
     for family in families:
@@ -578,6 +874,8 @@ def _print_dry_run(cfg: Config, report: DryRunReport) -> None:
     details = [f"{total} mails classés"]
     if report.skipped:
         details.append(f"{report.skipped} ignorés (envoyés, brouillons)")
+    if report.own:
+        details.append(f"{report.own} de tes adresses, non triés")
     if report.errors:
         details.append(f"{len(report.errors)} en erreur")
     typer.echo(" · ".join(details))
@@ -649,8 +947,7 @@ def resort(
             "Ajouter --all pour confirmer : toutes les questions seront reposées à Jev sur tous "
             "les mails (coût affiché avant de commencer)."
         )
-    cfg = _load_config(config)
-    _real_run(cfg, query, None, yes, force=True, report_csv=False)
+    _real_run(config, query, None, yes, force=True, report_csv=False)
 
 
 @app.command("eval")
@@ -987,3 +1284,126 @@ def labels_delete(
             _fail(str(exc))
     log.info("Label supprimé de Gmail : %s (%s)", link.name, label_id)
     typer.echo(f"Label « {link.name} » supprimé de Gmail.")
+
+
+@db_app.command("backup")
+def db_backup(
+    keep: Annotated[
+        int, typer.Option("--keep", min=1, help="Nombre de sauvegardes gardées.")
+    ] = DEFAULT_KEEP,
+) -> None:
+    """Sauvegarde la base à chaud dans backups/ (lancée avant chaque déploiement).
+
+    Ne prend pas le verrou et ne modifie jamais la base : elle marche pendant un passage, et
+    même sur une base d'une version plus récente du programme."""
+    setup_logging()
+    db_path = _db_path()
+    try:
+        result = backup_database(db_path, keep=keep)
+    except BackupError as exc:
+        log.error("Sauvegarde de la base impossible : %s", exc)
+        _fail(f"Sauvegarde impossible : {exc}", code=EXIT_STORAGE)
+        return
+    if result is None:
+        typer.echo(f"Aucune base ({db_path}) : rien à sauvegarder.")
+        return
+    typer.echo(
+        f"Sauvegarde vérifiée : {result.path} ({result.size / 1_000_000:.1f} Mo). "
+        f"{keep} gardées au plus."
+    )
+
+
+def _when(value: object) -> str:
+    """Date ISO enregistrée (UTC) → heure locale lisible."""
+    try:
+        moment = datetime.fromisoformat(str(value)).astimezone()
+    except ValueError:
+        return str(value)
+    return moment.strftime("%d/%m/%Y %H:%M")
+
+
+def _size(octets: int) -> str:
+    if octets < 1_000_000:
+        return f"{octets / 1000:.0f} Ko"
+    return f"{octets / 1_000_000:.1f} Mo"
+
+
+@app.command()
+def status(config: ConfigPath = Path("labels.yaml")) -> None:
+    """État de mailsort : dernier passage, erreurs, accès Gmail, dépense du mois, mails en
+    attente, place prise. Ne prend pas le verrou et ne se connecte pas à Gmail : marche
+    pendant un passage."""
+    db_path = _db_path()
+    if not db_path.exists():
+        typer.echo(f"Aucune base ({db_path}) : aucun passage n'a encore eu lieu.")
+        return
+    try:
+        limits = load_config(config).limits
+        config_note = ""
+    except ConfigError as exc:
+        limits = Limits()
+        config_note = f" (plafonds par défaut : {config} invalide, {len(exc.errors)} erreur(s))"
+    try:
+        db = Database.open_readonly(db_path)
+    except RuntimeError as exc:  # structure d'une autre version : rien n'est touché
+        _fail(f"État indisponible : {exc}.")
+        return
+    except sqlite3.Error as exc:
+        _fail(f"Base illisible : {exc}", code=EXIT_STORAGE)
+        return
+    with db:
+        ok, failed = db.last_runs()
+        gmail_state = json.loads(db.get_state("gmail_access") or "null")
+        spend = db.month_spend(month_key(time.time()))
+        counts = db.message_counts()
+        corrections = db.corrections_count()
+        text_size = db.corrections_size()
+        intents = len(db.pending_intents())
+        open_alerts = sorted(json.loads(db.get_state(OPEN_ALERTS_STATE) or "[]"))
+        jev_passes = int(db.get_state("jev_failed_passes") or 0)
+
+    if ok is None:
+        typer.echo("Dernier passage réussi : aucun")
+    else:
+        stats = ok.get("stats") or {}
+        typer.echo(
+            f"Dernier passage réussi : {_when(ok['finished_at'])} "
+            f"({stats.get('total', 0)} mails triés, {stats.get('new', 0)} nouveaux, "
+            f"{stats.get('corrections', 0)} corrections)"
+        )
+    if failed is None:
+        typer.echo("Dernière erreur : aucune depuis")
+    else:
+        typer.echo(f"Dernière erreur : {_when(failed['started_at'])} — {failed['error']}")
+    if gmail_state is None:
+        typer.echo("Accès Gmail : pas encore vérifié")
+    elif gmail_state.get("ok"):
+        typer.echo(f"Accès Gmail : OK (vérifié le {_when(gmail_state['at'])})")
+    else:
+        typer.echo(
+            f"Accès Gmail : REFUSÉ depuis le {_when(gmail_state['at'])} — "
+            "`mailsort auth` sur le Mac (README, « Reconnecter Gmail »)"
+        )
+    if jev_passes:
+        typer.echo(f"Jev : aucun appel réussi depuis {jev_passes} passage(s)")
+    typer.echo(f"Dépense de {month_name(spend.month)} : {spend.describe(limits)}{config_note}")
+    typer.echo(
+        f"Mails : {counts['done']} triés, {counts['pending']} en attente, "
+        f"{counts['own']} de tes adresses (jamais triés)"
+    )
+    if intents:
+        typer.echo(
+            f"Écritures interrompues : {intents} mail(s), remis d'accord au prochain passage"
+        )
+    typer.echo(f"Corrections : {corrections} (texte gardé : {_size(text_size)})")
+    backups = list_backups(db_path)
+    if backups:
+        total = sum(b.stat().st_size for b in backups)
+        last = datetime.fromtimestamp(backups[-1].stat().st_mtime)
+        typer.echo(
+            f"Sauvegardes : {len(backups)} ({_size(total)}), dernière le "
+            f"{last:%d/%m/%Y %H:%M} ({backups[-1].name})"
+        )
+    else:
+        typer.echo("Sauvegardes : aucune")
+    typer.echo(f"Alertes ouvertes : {', '.join(open_alerts) if open_alerts else 'aucune'}")

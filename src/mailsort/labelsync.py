@@ -7,8 +7,12 @@ mails déjà classés le gardent.
 - label jamais vu : on reprend un label Gmail qui porte déjà ce nom complet, sinon on le crée,
   avec sa couleur et la visibilité de sa famille ;
 - label connu, renommé dans le fichier (ou son parent) : renommé dans Gmail ;
-- label connu mais supprimé à la main dans Gmail : recréé, et la base oublie qu'il était posé
-  (plus aucun mail ne le porte) ;
+- label connu mais supprimé à la main dans Gmail : recréé avec son nom et sa couleur (ou repris
+  s'il a déjà été recréé à la main sous le même nom). La base garde les mails qui le portaient
+  et ses verrous : le passage le repose sur eux, et sa disparition n'est pas comptée comme des
+  refus (v2.1, correction 2) ;
+- label renommé à la main dans Gmail : il reprend le nom de `labels.yaml`, qui reste la
+  référence ;
 - label retiré du fichier : laissé dans Gmail, signalé dans le journal
   (`mailsort labels delete <id> --confirm` le supprime) ;
 - label désactivé (`enabled: false`) : gardé et renommé s'il existe, jamais créé.
@@ -96,13 +100,14 @@ def sync_labels(box: Gmail, db: Database, config: Config, *, dry_run: bool = Fal
         info = existing.get(link.gmail_id) if link else None
 
         if link is not None and info is None:
-            # Supprimé à la main dans Gmail : plus aucun mail ne le porte.
+            # Supprimé à la main dans Gmail : plus aucun mail ne le porte. Le lien est oublié,
+            # mais pas les mails qui le portaient : le passage le reposera sur eux.
             if dry_run:
+                result.recreated.append(label.id)
                 continue
             with db.transaction():
-                db.forget_label(label.id)
                 db.delete_gmail_label(label.id)
-            log.warning("Label %s supprimé dans Gmail : il sera recréé.", full)
+            log.warning("Label %s supprimé dans Gmail : recréé, puis reposé sur ses mails.", full)
             result.recreated.append(label.id)
 
         if info is not None:
@@ -117,7 +122,7 @@ def sync_labels(box: Gmail, db: Database, config: Config, *, dry_run: bool = Fal
                         "Gmail porte déjà ce nom. Le renommer ou le supprimer dans Gmail."
                     )
                 _rename(box, info, full)
-                log.info("Label renommé : %s → %s", info.name, full)
+                log.info("Label renommé : %s → %s (nom de labels.yaml)", info.name, full)
                 result.renamed.append((info.name, full))
                 remember(label.id, GmailLabelInfo(info.id, full))
             result.gmail_ids[label.id] = info.id

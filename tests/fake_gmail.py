@@ -136,6 +136,16 @@ class _Messages:
             ]
             return self.service.request("messages.list", {"messages": sent})
         ids = list(self.service.messages_by_id)
+
+        def labels_of(i: str) -> set[str]:
+            message = self.service.messages_by_id[i]
+            return set(message.get("labelIds") or []) if isinstance(message, dict) else set()
+
+        if kwargs.get("q") == "in:trash":
+            ids = [i for i in ids if "TRASH" in labels_of(i)]
+        elif not kwargs.get("includeSpamTrash"):
+            # Comme Gmail : spams et corbeille exclus des listes par défaut.
+            ids = [i for i in ids if not labels_of(i) & {"TRASH", "SPAM"}]
         if kwargs.get("labelIds"):
             wanted = set(kwargs["labelIds"])
             ids = [

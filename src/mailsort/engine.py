@@ -21,7 +21,7 @@ types, puis `decide` avec toutes les réponses de Jev.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from mailsort.config import REPLY_LABEL_ID, REVIEW_LABEL_ID, Config
 
@@ -85,6 +85,10 @@ class Decision:
     l'absence de repère pose 🤔 To Review : un mail peut avoir des doutes sans y aller."""
     no_landmark: bool = False
     """Aucun type, domaine ni nettoyage n'est posé (et aucune correction ne l'a tranché)."""
+    rules: Mapping[str, str] = field(default_factory=dict)
+    """Règle qui pose chaque label calculé : `direct` (seuil atteint), `pair` (type posé par
+    la règle de la paire) ou `secondary` (second passage). Les labels verrouillés n'y sont
+    pas : ils viennent d'Alexis."""
 
 
 # --------------------------------------------------------------------- outils
@@ -191,7 +195,8 @@ def decide(
 ) -> Decision:
     """Applique les règles de décision.
 
-    `user_replied_last` : le dernier message du fil vient de l'utilisateur (règle 6).
+    `user_replied_last` : l'utilisateur a répondu dans le fil après ce mail (règle 6 et
+    v2.1, correction 3) : ✉️ To Reply n'est pas posé.
     `locks` : corrections manuelles, `id` → True (verrouillé présent) ou False (verrouillé absent).
     """
     locks = dict(locks or {})
@@ -204,6 +209,7 @@ def decide(
     winner, winner_probability = _winner(answers.primary, options)
 
     computed: set[str] = set()
+    rules: dict[str, str] = {}
     doubts: list[Doubt] = []
     primary_type: str | None = None
     if not primary_confident(config, answers.primary):
@@ -211,6 +217,7 @@ def decide(
     elif winner != NONE_OPTION:
         primary_type = winner
         computed.add(winner)
+        rules[winner] = "direct" if winner_probability >= settings.types.primary_min else "pair"
 
     # 2-3. Type secondaire ---------------------------------------------------
     secondary_type: str | None = None
@@ -225,6 +232,7 @@ def decide(
         ):
             secondary_type = second
             computed.add(second)
+            rules[second] = "secondary"
 
     # 4. Labels oui/non ------------------------------------------------------
     yes_no_doubts: list[Doubt] = []
@@ -235,6 +243,7 @@ def decide(
         _check_probability(f"yes_no[{label.id}]", probability)
         if probability >= config.threshold_for(label):
             computed.add(label.id)
+            rules[label.id] = "direct"
         elif probability >= settings.doubt_min:
             yes_no_doubts.append(Doubt(label.family, label.id, probability))
 
@@ -287,6 +296,8 @@ def decide(
             wants_review = locks[REVIEW_LABEL_ID]
         if wants_review:
             final.add(REVIEW_LABEL_ID)
+            if REVIEW_LABEL_ID not in locks:
+                rules[REVIEW_LABEL_ID] = "direct"
 
     return Decision(
         labels=frozenset(final),
@@ -296,4 +307,5 @@ def decide(
         blocked=frozenset(blocked),
         review_reasons=tuple(reasons),
         no_landmark=no_landmark,
+        rules={i: r for i, r in rules.items() if i in final and i not in locked_present},
     )

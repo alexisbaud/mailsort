@@ -279,6 +279,15 @@ class ThreadInfo:
     """L'utilisateur a envoyé au moins un message dans le fil."""
     last_from_user: bool
     """Le dernier message du fil (brouillons exclus) vient de l'utilisateur."""
+    user_dates: tuple[int, ...] = ()
+    """Dates Gmail (ms) des messages de l'utilisateur dans le fil."""
+
+    def replied_after(self, internal_date: int | None) -> bool:
+        """L'utilisateur a écrit dans le fil après ce mail (date de réception Gmail, jamais
+        l'en-tête `Date`, qui peut mentir). Date inconnue : toute réponse compte."""
+        if internal_date is None:
+            return bool(self.user_dates)
+        return any(date > internal_date for date in self.user_dates)
 
 
 def headers_to_message(headers: Sequence[Mapping[str, str]]) -> Message:
@@ -447,9 +456,11 @@ class Gmail:
         limit: int | None = None,
         *,
         label_ids: Sequence[str] | None = None,
+        include_spam_trash: bool = False,
     ) -> Iterator[tuple[str, str]]:
         """(id, thread_id) des messages, du plus récent au plus ancien (spams et corbeille
-        exclus). `label_ids` : seulement les messages qui portent ces labels."""
+        exclus, sauf avec `include_spam_trash`). `label_ids` : seulement les messages qui
+        portent ces labels."""
         page_token: str | None = None
         count = 0
         while True:
@@ -462,6 +473,8 @@ class Gmail:
             }
             if label_ids:
                 params["labelIds"] = list(label_ids)
+            if include_spam_trash:
+                params["includeSpamTrash"] = True
             response = self._execute(self._users.messages().list(**params), "messages.list")
             for item in response.get("messages") or []:
                 yield item["id"], item["threadId"]
@@ -507,18 +520,48 @@ class Gmail:
         )
         return headers_to_message((data.get("payload") or {}).get("headers") or [])
 
-    def thread_info(self, thread_id: str) -> ThreadInfo:
+    def get_label_ids(self, message_id: str) -> frozenset[str]:
+        """Labels portés par un mail, sans lire son contenu."""
         data = self._execute(
-            self._users.threads().get(userId="me", id=thread_id, format="minimal"), "threads.get"
+            self._users.messages().get(userId="me", id=message_id, format="minimal"),
+            "messages.get",
+        )
+        return frozenset(data.get("labelIds") or [])
+
+    def thread_info(
+        self, thread_id: str, is_user: Callable[[str | None], bool] | None = None
+    ) -> ThreadInfo:
+        """Qui a écrit dans le fil, et quand. Un message de l'utilisateur est un message
+        envoyé (`SENT`), ou dont l'expéditeur est une de ses adresses (`is_user`)."""
+        data = self._execute(
+            self._users.threads().get(
+                userId="me", id=thread_id, format="metadata", metadataHeaders=["From"]
+            ),
+            "threads.get",
         )
         messages = [
             m for m in data.get("messages") or [] if "DRAFT" not in (m.get("labelIds") or [])
         ]
-        sent = ["SENT" in (m.get("labelIds") or []) for m in messages]
         if not messages:
             return ThreadInfo(user_replied=False, last_from_user=False)
-        last = max(range(len(messages)), key=lambda i: int(messages[i].get("internalDate") or 0))
-        return ThreadInfo(user_replied=any(sent), last_from_user=sent[last])
+
+        def from_user(message: Mapping[str, Any]) -> bool:
+            if "SENT" in (message.get("labelIds") or []):
+                return True
+            if is_user is None:
+                return False
+            headers = (message.get("payload") or {}).get("headers") or []
+            sender = next((h["value"] for h in headers if h["name"].lower() == "from"), None)
+            return is_user(sender)
+
+        mine = [from_user(m) for m in messages]
+        dates = [int(m.get("internalDate") or 0) for m in messages]
+        last = max(range(len(messages)), key=lambda i: dates[i])
+        return ThreadInfo(
+            user_replied=any(mine),
+            last_from_user=mine[last],
+            user_dates=tuple(d for d, m in zip(dates, mine, strict=True) if m),
+        )
 
     # ------------------------------------------------------------------ écriture
 

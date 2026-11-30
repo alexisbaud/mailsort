@@ -139,7 +139,7 @@ def test_unreadable_database_sends_storage_alert(monkeypatch, tmp_path, spool):
 
     monkeypatch.setattr(Database, "open", classmethod(broken))
     result = runner.invoke(app, ["run", *config])
-    assert result.exit_code == 1
+    assert result.exit_code == 3  # stockage (v2.1)
     assert "Base illisible ou disque plein" in result.output
     (event,) = _events(spool)
     assert event["key"] == "storage" and event["level"] == "urgent"

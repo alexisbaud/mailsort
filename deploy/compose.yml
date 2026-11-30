@@ -15,7 +15,11 @@
 #   site mailsort run --rm mailsort run --dry-run    # passage à blanc
 #
 # Aucun service ne tourne en permanence : pour vps-deploy, c'est un site « tâche ». Il
-# télécharge l'image, lance le service `check` et n'adopte la version que s'il réussit.
+# télécharge l'image, lance le service `migrate` (sauvegarde de la base), puis `check`, et
+# n'adopte la version que si les deux réussissent.
+#
+# Tout service ajouté ici doit avoir un profil : vps-deploy prend un service sans profil pour
+# un service permanent, et traiterait alors mailsort comme un site.
 name: ${SITE:?SITE manquant dans .env}
 
 # Réglages communs : conteneur verrouillé (système de fichiers en lecture seule sauf /data
@@ -45,7 +49,7 @@ services:
       GOOGLE_TOKEN_FILE: /data/token.json
       GOOGLE_CLIENT_SECRET_FILE: /data/credentials.json
       MAILSORT_LABELS: /app/labels.yaml
-      # Surveillance du VPS : battement, alertes et résumé, un fichier JSON par événement.
+      # Surveillance du VPS : battement et alertes, un fichier JSON par événement.
       MAILSORT_MONITOR_DIR: /monitor
     volumes:
       - ./data:/data
@@ -59,3 +63,16 @@ services:
     profiles: [tools]
     command: ['labels', 'check']
     network_mode: none
+
+  # Sauvegarde de la base avant chaque déploiement, lancée par vps-deploy avec l'image de la
+  # nouvelle version : copie à chaud dans data/backups/ (10 gardées), vérifiée. Ne prend pas
+  # le verrou et ne change jamais la structure de la base (elle change au premier passage de
+  # la nouvelle version, après une autre sauvegarde). Si elle échoue, la version n'est pas
+  # adoptée. Sans secret, sans réseau.
+  migrate:
+    <<: *locked
+    profiles: [tools]
+    command: ['db', 'backup']
+    network_mode: none
+    volumes:
+      - ./data:/data

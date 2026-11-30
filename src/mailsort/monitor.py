@@ -121,6 +121,39 @@ GMAIL_AUTH_BODY = (
     "À faire : `uv run mailsort auth` sur le Mac, puis copier token.json sur le VPS "
     "(README de mailsort, « Reconnecter Gmail »)."
 )
+JEV_AUTH_TITLE = "Accès Jev refusé"
+JEV_AUTH_BODY = (
+    "Jev refuse l'accès (clé refusée ou crédit épuisé) : {cause}\n"
+    "Le tri est arrêté : aucun mail n'est traité.\n"
+    "À faire : vérifier la clé et le crédit dans la console TypeSafe, puis TYPESAFE_API_KEY "
+    "dans /srv/mailsort/.env."
+)
+JEV_DOWN_TITLE = "Jev ne répond plus"
+JEV_DOWN_BODY = (
+    "Aucun appel à Jev n'a réussi depuis {passes} passages : {cause}\n"
+    "Les nouveaux mails attendent et seront triés dès que Jev répondra.\n"
+    "À faire : rien ; si cela dure, regarder l'état du service TypeSafe."
+)
+JEV_BUDGET_TITLE = "Budget Jev du mois atteint"
+JEV_BUDGET_BODY = (
+    "Dépense Jev de {month} : {spent:.2f} $ sur {budget:g} $.\n"
+    "Le travail de fond (nouvelles notations) attend le mois prochain ; les nouveaux mails "
+    "sont toujours triés.\n"
+    "À faire : rien, ou relever limits.jev_monthly_budget_usd dans labels.yaml."
+)
+JEV_HARD_CAP_TITLE = "Plafond de sécurité Jev atteint"
+JEV_HARD_CAP_BODY = (
+    "Dépense Jev de {month} : {spent:.2f} $, plafond de sécurité {cap:g} $.\n"
+    "Même les nouveaux mails attendent le mois prochain.\n"
+    "À faire : vérifier le journal de mailsort, un emballement est probable "
+    "(sudo tail -n 200 /srv/mailsort/data/logs/mailsort.log)."
+)
+CONFIG_TITLE = "Configuration invalide"
+CONFIG_BODY = (
+    "{where} est invalide : {errors}\n"
+    "{consequence}\n"
+    "À faire : corriger le fichier et la ligne indiqués."
+)
 STORAGE_TITLE = "Base illisible ou disque plein"
 STORAGE_BODY = (
     "La base de mailsort ne s'ouvre pas ou ne peut plus écrire : {cause}\n"
@@ -147,3 +180,56 @@ def gmail_auth_lost(monitor: Monitor, cause: str) -> None:
 
 def storage_failed(monitor: Monitor, cause: str) -> None:
     monitor.alert("storage", "urgent", STORAGE_TITLE, STORAGE_BODY.format(cause=_first_line(cause)))
+
+
+def jev_auth_refused(monitor: Monitor, cause: str) -> None:
+    monitor.alert(
+        "jev-auth",
+        "urgent",
+        JEV_AUTH_TITLE,
+        JEV_AUTH_BODY.format(cause=_first_line(cause)),
+        until_success=True,
+    )
+
+
+def jev_down(monitor: Monitor, passes: int, cause: str) -> None:
+    monitor.alert(
+        "jev-down",
+        "important",
+        JEV_DOWN_TITLE,
+        JEV_DOWN_BODY.format(passes=passes, cause=_first_line(cause)),
+    )
+
+
+def jev_budget(monitor: Monitor, month: str, spent: float, budget: float) -> None:
+    monitor.alert(
+        "jev-budget",
+        "important",
+        JEV_BUDGET_TITLE,
+        JEV_BUDGET_BODY.format(month=month, spent=spent, budget=budget),
+    )
+
+
+def jev_hard_cap(monitor: Monitor, month: str, spent: float, cap: float) -> None:
+    monitor.alert(
+        "jev-hard-cap",
+        "urgent",
+        JEV_HARD_CAP_TITLE,
+        JEV_HARD_CAP_BODY.format(month=month, spent=spent, cap=cap),
+    )
+
+
+def config_invalid(monitor: Monitor, where: str, errors: list[str], *, fallback: bool) -> None:
+    consequence = (
+        "Le tri continue avec la dernière configuration valide."
+        if fallback
+        else "Le tri est arrêté : aucune configuration de secours utilisable."
+    )
+    monitor.alert(
+        "config",
+        "important",
+        CONFIG_TITLE,
+        CONFIG_BODY.format(
+            where=where, errors=_cut(" ; ".join(errors), 600), consequence=consequence
+        ),
+    )

@@ -455,3 +455,76 @@ def test_new_settings_are_validated(tmp_path, mutate, expected):
     d = data()
     mutate(d)
     assert any(expected in e for e in errors_for(tmp_path, d))
+
+
+# ------------------------------------------------------------- plafonds (limits)
+
+
+def test_repo_limits_match_spec():
+    limits = load_config(REPO_LABELS).limits
+    assert limits.jev_mails_per_pass == 2000
+    assert limits.jev_monthly_budget_usd == 5
+    assert limits.new_mails_hard_cap_multiplier == 3
+    assert limits.claude_monthly_budget_usd == 10
+    assert limits.claude_dossier_max_mails == 40
+    assert limits.claude_dossier_max_tokens_per_mail == 1500
+    assert limits.corrections_max_mb == 50
+
+
+def test_limits_default_when_absent(tmp_path):
+    assert load_config(write(tmp_path, data())).limits.jev_mails_per_pass == 2000
+
+
+def test_limits_do_not_change_fingerprints(tmp_path):
+    before = load_config(write(tmp_path, data()))
+    d = data()
+    d["limits"] = {"jev_monthly_budget_usd": 8, "jev_mails_per_pass": 100}
+    after = load_config(write(tmp_path, d))
+    assert after.rules_fingerprint() == before.rules_fingerprint()
+    assert after.question_fingerprints() == before.question_fingerprints()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("jev_monthly_budget_usd", -1),
+        ("claude_monthly_budget_usd", -0.5),
+        ("new_mails_hard_cap_multiplier", 0.5),
+        ("jev_mails_per_pass", 0),
+        ("claude_dossier_max_mails", -3),
+        ("corrections_max_mb", 0),
+        ("jev_mails_per_pass", "beaucoup"),
+        ("unknown_limit", 1),
+    ],
+)
+def test_impossible_limits_are_refused_with_file_and_line(tmp_path, field, value):
+    d = data()
+    d["limits"] = {"jev_mails_per_pass": 2000, field: value}
+    path = write(tmp_path, d)
+    with pytest.raises(ConfigError) as exc_info:
+        load_config(path)
+    (error,) = exc_info.value.errors
+    assert f"limits.{field}" in error
+    lines = path.read_text(encoding="utf-8").splitlines()
+    line = next(i for i, text in enumerate(lines, 1) if text.strip().startswith(f"{field}:"))
+    assert error.endswith(f"(ligne {line})")
+    assert str(path) in str(exc_info.value)
+
+
+def test_cli_labels_check_reports_limit_line(tmp_path):
+    d = data()
+    d["limits"] = {"new_mails_hard_cap_multiplier": 0.9}
+    result = runner.invoke(app, ["labels", "check", "--config", str(write(tmp_path, d))])
+    assert result.exit_code == 1
+    assert "limits.new_mails_hard_cap_multiplier" in result.output
+    assert "(ligne " in result.output
+
+
+def test_missing_field_points_to_parent_line(tmp_path):
+    d = data()
+    del d["settings"]["types"]["primary_min"]
+    path = write(tmp_path, d)
+    (error,) = errors_for(tmp_path, d)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    line = next(i for i, text in enumerate(lines, 1) if text.strip() == "types:")
+    assert "settings.types.primary_min" in error and error.endswith(f"(ligne {line})")
