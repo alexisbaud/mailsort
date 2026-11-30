@@ -19,7 +19,7 @@ from test_runner import (
 
 from mailsort.addresses import UserAddresses, normalize
 from mailsort.db import Database
-from mailsort.gmail import Gmail, GmailError
+from mailsort.gmail import Gmail, GmailError, GmailQuotaError
 from mailsort.sorter import Runner
 
 
@@ -106,9 +106,15 @@ def test_stopped_run_keeps_previous_trash_photo(db):
         http_error(403, "Quota exceeded: Queries per day", reason="dailyLimitExceeded")
     ]
     service.messages_by_id["m5"] = gmail_message("m5", "t5", Subject="Facture")
-    _, report, _ = sort(service, db)
-    assert report.stopped
+    # Le texte du mail mis à la corbeille est lu dès la préparation (apprentissage, v2) : le
+    # quota épuisé arrête le passage avant tout tri.
+    with pytest.raises(GmailQuotaError):
+        sort(service, db)
     assert db.trash_photo() == set()
+    assert db.active_trash_correction("m2") is None
+    # Quota revenu : la suppression est vue (une seule fois) au passage suivant.
+    _, report, _ = sort(service, db)
+    assert report.deletions == 1 and db.active_trash_correction("m2") is not None
 
 
 def test_message_deleted_for_good_keeps_its_corrections(db):
@@ -129,9 +135,9 @@ def test_photo_costs_lists_only(db):
     sort(service, db)
     assert service.count("messages.get") == 0
     assert service.count("threads.get") == 0
-    # Tous les mails, chaque label géré (dont To Review), la corbeille, les envoyés : des
-    # listes seulement, une page chacune ici (500 identifiants par page).
-    assert service.count("messages.list") == 1 + len(CONFIG.labels) + 2
+    # Tous les mails, chaque label géré (dont To Review), la corbeille, le spam (mails
+    # supprimés pour de bon, v2), les envoyés : des listes seulement, une page chacune ici.
+    assert service.count("messages.list") == 1 + len(CONFIG.labels) + 3
 
 
 # ================================================ correction 1 : l'intention d'abord

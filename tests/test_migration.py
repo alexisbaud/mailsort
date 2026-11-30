@@ -1,4 +1,5 @@
-"""Structure de la base, version 3 : corrections pensées pour l'apprentissage (plan J2, 2.1.4).
+"""Structure de la base : version 3, corrections pensées pour l'apprentissage (plan J2, 2.1.4) ;
+version 4, apprentissage (plan J3, 3.1.1) ; version 5, vérifications des dossiers Claude (3.5.3).
 
 La base de départ est construite avec les migrations 1 et 2 telles qu'elles ont été livrées :
 c'est le format réel de la base du VPS avant la v2.1."""
@@ -46,15 +47,15 @@ def make_v2_base(path):
     conn.close()
 
 
-def test_schema_version_is_3():
-    assert SCHEMA_VERSION == 3
+def test_schema_version_is_5():
+    assert SCHEMA_VERSION == 5
 
 
 def test_migration_v2_to_v3_keeps_everything(tmp_path):
     path = tmp_path / "mailsort.db"
     make_v2_base(path)
     with Database.open(path) as db:
-        assert db.schema_version == 3
+        assert db.schema_version == SCHEMA_VERSION
         assert db.known_message_ids() == {"m1"}
         assert db.applied_labels("m1") == {"work"}
         assert db.locks("m1") == {"banking": False}
@@ -83,7 +84,7 @@ def test_migration_backs_up_first_with_old_version_name(tmp_path):
     assert copy.execute("PRAGMA user_version").fetchone()[0] == 2
     assert copy.execute("SELECT COUNT(*) FROM corrections").fetchone()[0] == 2
     copy.close()
-    # Déjà en version 3 : plus de sauvegarde à l'ouverture.
+    # Déjà à jour : plus de sauvegarde à l'ouverture.
     Database.open(path).close()
     assert len(list_backups(path)) == 1
 
@@ -210,3 +211,103 @@ def test_sync_pending_becomes_a_resync_intent(tmp_path):
         assert "sync_pending" not in columns
         assert db.get_message("m1").from_user is None  # vérifié au prochain passage
         assert db.trash_photo() is None  # pas encore de photo de la corbeille
+
+
+# ===================================================================== version 4
+
+
+def make_v3_base(path):
+    """Base au format de la version 3 (celle du VPS en fin de J2) : un mail noté, une correction
+    de type et une de domaine."""
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA journal_mode = WAL")
+    for version in (1, 2, 3):
+        for statement in _split_sql(_MIGRATIONS[version]):
+            conn.execute(statement)
+        conn.execute(f"PRAGMA user_version = {version}")
+    now = "2026-11-30T10:00:00+00:00"
+    conn.execute(
+        "INSERT INTO messages (id, thread_id, internal_date, first_seen_at, status)"
+        " VALUES ('m1', 't1', 1000, ?, 'done')",
+        (now,),
+    )
+    conn.executemany(
+        "INSERT INTO answers (message_id, question, fingerprint, probabilities, asked_at)"
+        " VALUES ('m1', ?, 'fp', ?, ?)",
+        [
+            ("@types", '{"payments": 0.43, "subscriptions_services": 0.5, "@none": 0.07}', now),
+            ("@types:secondary", '{"payments": 0.81, "@none": 0.19}', now),
+            ("housing", '{"yes": 0.95}', now),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO corrections (message_id, label_id, action, probability, rule, corrected_at)"
+        " VALUES ('m1', ?, ?, ?, ?, ?)",
+        [("payments", "added", 0.43, "manual", now), ("housing", "removed", 0.95, "direct", now)],
+    )
+    conn.execute(
+        "INSERT INTO corrections (message_id, label_id, action, probability, corrected_at)"
+        " VALUES ('gone', 'work', 'added', 0.2, ?)",
+        (now,),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_migration_v3_to_v4_keeps_corrections_and_their_profile(tmp_path):
+    import json
+
+    path = tmp_path / "mailsort.db"
+    make_v3_base(path)
+    with Database.open(path) as db:
+        assert db.schema_version == SCHEMA_VERSION
+        rows = {
+            row["label_id"]: row
+            for row in db._conn.execute(
+                "SELECT label_id, probability, current_probability, types_profile FROM corrections"
+            )
+        }
+        tables = {
+            row[0]
+            for row in db._conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+    assert rows["payments"]["current_probability"] == 0.43
+    profile = json.loads(rows["payments"]["types_profile"])
+    assert profile["@types"]["payments"] == 0.43
+    assert profile["@types:secondary"]["payments"] == 0.81
+    assert "housing" not in profile  # seulement le profil des types
+    assert json.loads(rows["housing"]["types_profile"])["@types"]["@none"] == 0.07
+    # Correction dont le mail a disparu : pas de profil, mais rien de perdu.
+    assert rows["work"]["types_profile"] is None
+    assert rows["work"]["current_probability"] == 0.2
+    assert {
+        "senders",
+        "learned_thresholds",
+        "learned_versions",
+        "pair_exceptions",
+        "dossiers",
+        "ignored_senders",
+    } <= tables
+    (backup,) = list_backups(path)
+    assert backup.name.endswith("-schema3.db")
+
+
+def test_v4_keeps_one_queued_dossier_and_one_active_version_per_label(tmp_path):
+    with Database.open(tmp_path / "mailsort.db") as db:
+        insert_dossier = (
+            "INSERT INTO dossiers (label_id, kind, status, corrections_fingerprint, opened_at)"
+            " VALUES ('payments', 'label', ?, 'fp', 'now')"
+        )
+        with db.transaction():
+            db._conn.execute(insert_dossier, ("queued",))
+            db._conn.execute(insert_dossier, ("applied",))
+        with pytest.raises(sqlite3.IntegrityError), db.transaction():
+            db._conn.execute(insert_dossier, ("queued",))
+        insert_version = (
+            "INSERT INTO learned_versions (label_id, version, base_fingerprint, origin,"
+            " created_at) VALUES ('payments', ?, 'fp', 'claude', 'now')"
+        )
+        with db.transaction():
+            db._conn.execute(insert_version, (1,))
+        with pytest.raises(sqlite3.IntegrityError), db.transaction():
+            db._conn.execute(insert_version, (2,))

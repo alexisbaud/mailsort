@@ -154,6 +154,27 @@ CONFIG_BODY = (
     "{consequence}\n"
     "À faire : corriger le fichier et la ligne indiqués."
 )
+QUARANTINE_TITLE = "Corrections en masse mises de côté"
+QUARANTINE_BODY = (
+    "{count} corrections sur {label} en un seul passage : elles restent sur tes mails, mais "
+    "n'apprennent rien (quarantaine).\n"
+    "À faire : si c'étaient de vraies corrections, `mailsort corrections release` sur le VPS "
+    "(site mailsort run --rm mailsort corrections release) ; sinon rien, l'alerte se ferme "
+    "seule dans 7 jours."
+)
+CLAUDE_DOWN_TITLE = "Claude ne répond plus"
+CLAUDE_DOWN_BODY = (
+    "Les {failures} derniers appels à Claude pour les dossiers d'apprentissage ont échoué : "
+    "{cause}\n"
+    "Le tri continue normalement ; les dossiers attendent dans la file.\n"
+    "À faire : vérifier ANTHROPIC_API_KEY et le crédit de l'API Claude si cela dure."
+)
+CLAUDE_BUDGET_TITLE = "Budget Claude du mois atteint"
+CLAUDE_BUDGET_BODY = (
+    "Dépense Claude de {month} : {spent:.2f} $ sur {budget:g} $.\n"
+    "Les dossiers d'apprentissage attendent le mois prochain ; le tri continue.\n"
+    "À faire : rien, ou relever limits.claude_monthly_budget_usd dans labels.yaml."
+)
 STORAGE_TITLE = "Base illisible ou disque plein"
 STORAGE_BODY = (
     "La base de mailsort ne s'ouvre pas ou ne peut plus écrire : {cause}\n"
@@ -189,6 +210,15 @@ def jev_auth_refused(monitor: Monitor, cause: str) -> None:
         JEV_AUTH_TITLE,
         JEV_AUTH_BODY.format(cause=_first_line(cause)),
         until_success=True,
+    )
+
+
+def quarantine(monitor: Monitor, label_id: str, label_name: str, count: int) -> None:
+    monitor.alert(
+        f"quarantine:{label_id}",
+        "important",
+        QUARANTINE_TITLE,
+        QUARANTINE_BODY.format(count=count, label=label_name),
     )
 
 
@@ -232,4 +262,22 @@ def config_invalid(monitor: Monitor, where: str, errors: list[str], *, fallback:
         CONFIG_BODY.format(
             where=where, errors=_cut(" ; ".join(errors), 600), consequence=consequence
         ),
+    )
+
+
+def claude_down(monitor: Monitor, failures: int, cause: str) -> None:
+    monitor.alert(
+        "claude-down",
+        "important",
+        CLAUDE_DOWN_TITLE,
+        CLAUDE_DOWN_BODY.format(failures=failures, cause=_first_line(cause)),
+    )
+
+
+def claude_budget(monitor: Monitor, month: str, spent: float, budget: float) -> None:
+    monitor.alert(
+        "claude-budget",
+        "important",
+        CLAUDE_BUDGET_TITLE,
+        CLAUDE_BUDGET_BODY.format(month=month, spent=spent, budget=budget),
     )

@@ -45,7 +45,7 @@ limits:
   jev_mails_per_pass: 2000            # au-delà, le reste attend le passage suivant
   jev_monthly_budget_usd: 5           # travail de fond (nouvelles notations) arrêté au-delà
   new_mails_hard_cap_multiplier: 3    # les nouveaux mails ne s'arrêtent qu'à 3 × le budget Jev
-  claude_monthly_budget_usd: 10       # apprentissage (spec v2) : pas encore utilisé
+  claude_monthly_budget_usd: 10       # dossiers Claude (spec v2) : appels arrêtés au-delà
   claude_dossier_max_mails: 40        # apprentissage : mails envoyés à Claude par dossier
   claude_dossier_max_tokens_per_mail: 1500
   corrections_max_mb: 50              # apprentissage : au-delà, les corrections inutiles partent

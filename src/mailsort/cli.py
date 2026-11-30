@@ -21,6 +21,7 @@ from dotenv import find_dotenv, load_dotenv
 from mailsort import __version__, gmail, jev
 from mailsort.backup import DEFAULT_KEEP, BackupError, backup_database, list_backups
 from mailsort.budget import month_key, month_name
+from mailsort.claude import ClaudeAuthError, ClaudeClient, ClaudeError
 from mailsort.clean import (
     CHARS_PER_TOKEN,
     attachment_names,
@@ -39,21 +40,40 @@ from mailsort.config import (
     load_config,
 )
 from mailsort.db import Database
+from mailsort.dossiers import (
+    FAILURES_STATE,
+    ROLLBACK_STATE,
+    DossierEvents,
+    DossierWork,
+    Rehearsal,
+    corrections_fingerprint,
+)
 from mailsort.engine import NONE_OPTION
-from mailsort.evaluate import DEFAULT_PAIRS, Evaluation, parse_pair
+from mailsort.evaluate import (
+    DEFAULT_PAIRS,
+    CorrectionsAgreement,
+    Evaluation,
+    corrections_agreement,
+    parse_pair,
+)
 from mailsort.labelsync import PARENT_KEY, LabelSyncError
+from mailsort.learning import Knowledge, LearningData
 from mailsort.monitor import (
     Monitor,
+    claude_budget,
+    claude_down,
     config_invalid,
     gmail_auth_lost,
     jev_auth_refused,
     jev_budget,
     jev_down,
     jev_hard_cap,
+    quarantine,
     storage_failed,
 )
 from mailsort.prepare import MailSummary, summarize, summarize_message
 from mailsort.runtime import AlreadyRunning, run_lock, setup_logging, stop_on_sigterm
+from mailsort.senders import psl_version
 from mailsort.sorter import (
     TOKENS_PER_MAIL_ESTIMATE,
     DryRun,
@@ -69,6 +89,7 @@ from mailsort.sorter import (
     reply_too_old,
     write_rows_csv,
 )
+from mailsort.versions import Learned, QuestionFingerprints, export_yaml
 
 log = logging.getLogger("mailsort")
 
@@ -91,6 +112,12 @@ labels_app = typer.Typer(help="Gestion des labels Gmail.", no_args_is_help=True)
 app.add_typer(labels_app, name="labels")
 db_app = typer.Typer(help="Base de données : sauvegarde.", no_args_is_help=True)
 app.add_typer(db_app, name="db")
+corrections_app = typer.Typer(help="Corrections manuelles : liste, quarantaine.")
+app.add_typer(corrections_app, name="corrections")
+learned_app = typer.Typer(
+    help="Ce que le programme a appris de tes corrections.", no_args_is_help=True
+)
+app.add_typer(learned_app, name="learned")
 
 # Codes de sortie d'un passage (spec v2.1, « Brancher mailsort à la surveillance du VPS ») :
 # 0 réussi ; le gardien du VPS voit tout code non nul, même si l'alerte n'a pas pu partir.
@@ -107,6 +134,9 @@ LAST_GOOD_CONFIG = "labels.last-good.yaml"
 """Copie de la dernière configuration valide, à côté de la base (v2.1)."""
 
 JEV_DOWN_AFTER_PASSES = 3
+QUARANTINE_STATE = "quarantine_alerts"
+"""Alertes de quarantaine ouvertes : label → date d'envoi (fermées au bout de 7 jours)."""
+QUARANTINE_ALERT_DAYS = 7
 """Passages d'affilée avec des échecs de Jev et aucun appel réussi avant l'alerte `jev-down`."""
 
 
@@ -146,7 +176,12 @@ def _progress(length: int, label: str) -> Iterator[Callable[[], None]]:
         yield lambda: None
         return
     with typer.progressbar(length=length, label=label, file=sys.stderr) as bar:
-        yield lambda: bar.update(1)
+
+        def advance() -> None:
+            bar.update(1)
+
+        advance.bar = bar  # type: ignore[attr-defined]  (longueur corrigée en route)
+        yield advance
 
 
 def _jev_client(monitor: Monitor | None = None) -> jev.JevClient:
@@ -157,6 +192,20 @@ def _jev_client(monitor: Monitor | None = None) -> jev.JevClient:
             jev_auth_refused(monitor, str(exc))
         _abort(str(exc))
         raise  # pour le typage : _abort lève toujours
+
+
+def _claude_client() -> ClaudeClient | None:
+    """Client Claude des dossiers (spec v2) ; None sans ANTHROPIC_API_KEY : les dossiers
+    attendent dans la file, le tri n'en dépend pas."""
+    try:
+        return ClaudeClient.from_env()
+    except ClaudeAuthError:
+        return None
+
+
+def learned_yaml_path() -> Path:
+    """`labels.learned.yaml`, à côté de la base (dossier de données du VPS)."""
+    return _db_path().with_name("labels.learned.yaml")
 
 
 def _note_state(key: str, value: dict[str, object]) -> None:
@@ -326,6 +375,20 @@ def run(
     _real_run(config, query, None if all_ else limit, yes, force=False, report_csv=report_csv)
 
 
+def _catch_up_senders(classifier: DryRun) -> None:
+    """Rattrapage unique des expéditeurs (spec v2), annoncé : sans cela, le passage semble
+    bloqué pendant que le programme relit l'en-tête `From` des mails déjà triés."""
+    pending = len(classifier.db.messages_without_sender())
+    if not pending:
+        return
+    typer.echo(
+        f"Rattrapage des expéditeurs : {pending} mail(s) à relire dans Gmail (une seule fois, "
+        f"environ {max(1, round(pending * 0.12 / 60))} min)…"
+    )
+    with _progress(pending, "Expéditeurs") as advance:
+        classifier.catch_up_senders(advance)
+
+
 def _dry_run(cfg: Config, query: str, limit: int | None, yes: bool, review: bool) -> None:
     box = _connect_gmail(authorize_if_missing=True)
     client = _jev_client()
@@ -335,6 +398,7 @@ def _dry_run(cfg: Config, query: str, limit: int | None, yes: bool, review: bool
             try:
                 dry = DryRun(box, client, db, cfg, user_addresses=_user_addresses())
                 typer.echo("Passage à blanc : rien n'est modifié dans Gmail.")
+                _catch_up_senders(dry)
                 typer.echo("Liste des mails…")
                 messages = dry.list_messages(query, limit)
                 to_ask = dry.uncached_count(messages)
@@ -346,7 +410,10 @@ def _dry_run(cfg: Config, query: str, limit: int | None, yes: bool, review: bool
                 _confirm_cost(to_ask, yes)
                 with _progress(len(messages), "Classement") as advance:
                     report = dry.run(messages, progress=advance)
-                typer.echo("Aperçu de la synchronisation (rien n'est écrit)…")
+                typer.echo(
+                    "Aperçu de la synchronisation (rien n'est écrit) : un vrai passage rejoué sur"
+                    " une copie de la base, une à quelques minutes…"
+                )
                 sync = preview_sync(
                     box, client, db, cfg, query, limit, user_addresses=_user_addresses()
                 )
@@ -595,7 +662,49 @@ def _after_run(
         else:
             resolve("jev-budget")
 
+    # Dossiers Claude (spec v2) : Claude en panne, budget du mois.
+    failures = int(db.get_state(FAILURES_STATE) or 0)
+    events = report.dossiers
+    if failures >= cfg.claude.down_after_failures:
+        cause = (events.auth_error if events else None) or "appels en échec"
+        raise_alert("claude-down", lambda: claude_down(monitor, failures, cause))
+    elif failures == 0:
+        resolve("claude-down")
+    if events is not None and events.budget_blocked and spend is not None:
+        raise_alert(
+            "claude-budget",
+            lambda: claude_budget(
+                monitor,
+                month_name(spend.month),
+                spend.claude,
+                cfg.limits.claude_monthly_budget_usd,
+            ),
+        )
+    elif spend is not None and spend.claude < cfg.limits.claude_monthly_budget_usd:
+        resolve("claude-budget")
+
+    # Quarantaine (v2.1, correction 10) : alerte à l'ouverture, fermée à la libération ou au
+    # bout de 7 jours (la quarantaine, elle, reste).
+    quarantines = json.loads(db.get_state(QUARANTINE_STATE) or "{}")
+    for label_id, count in sorted(report.quarantined.items()):
+        label = cfg.by_id.get(label_id)
+        name = label.name if label else label_id
+        raise_alert(
+            f"quarantine:{label_id}",
+            lambda label_id=label_id, name=name, count=count: quarantine(
+                monitor, label_id, name, count
+            ),
+        )
+        quarantines[label_id] = _now_iso()
+    remaining = db.quarantined_counts()
+    for label_id, since in sorted(quarantines.items()):
+        age = datetime.now().astimezone() - datetime.fromisoformat(since)
+        if label_id not in remaining or age.days >= QUARANTINE_ALERT_DAYS:
+            resolve(f"quarantine:{label_id}")
+            del quarantines[label_id]
+
     with db.transaction():
+        db.set_state(QUARANTINE_STATE, json.dumps(quarantines))
         db.set_state("gmail_access", json.dumps({"ok": True, "at": _now_iso()}))
         db.set_state("jev_failed_passes", str(passes))
         db.set_state(OPEN_ALERTS_STATE, json.dumps(sorted(opened)))
@@ -633,6 +742,7 @@ def _run_passage(
         user_addresses=_user_addresses(),
         force=force,
         keep_rows=report_csv,
+        claude=_claude_client(),
     )
     try:
         typer.echo("Synchronisation des labels et photo de Gmail…")
@@ -683,6 +793,11 @@ def _run_passage(
 
     with db.transaction():
         db.finish_run(run_id, report.as_stats(), report.stopped)
+    try:
+        if export_yaml(db, cfg, learned_yaml_path()):
+            log.info("labels.learned.yaml régénéré.")
+    except OSError as exc:
+        log.warning("labels.learned.yaml non écrit : %s", exc)
     _log_report(cfg, report, box)
     _print_run(cfg, report)
     if report_csv:
@@ -756,6 +871,19 @@ def _log_report(cfg: Config, report: RunReport, box: gmail.Gmail) -> None:
         report.own,
         "?" if report.trashed is None else report.trashed,
     )
+    log.info(
+        "Apprentissage : %d suppression(s) apprise(s) pour 🗑️ Deletable, %d restaurée(s), "
+        "%d ignorée(s) ; %d seuil(s) appris (%d modifié(s) pendant ce passage) ; "
+        "quarantaine : %s",
+        report.deletions,
+        report.restored,
+        sum(report.deletions_ignored.values()),
+        report.learned_total,
+        len(report.learned_changes),
+        fmt(Counter(report.quarantined)),
+    )
+    for line in dossier_lines(cfg, report.dossiers):
+        log.info("Dossiers Claude : %s", line)
     log.info("Labels ajoutés : %s", fmt(report.added))
     log.info("Labels retirés : %s", fmt(report.removed))
     log.info("Labels présents : %s", fmt(report.label_counts))
@@ -773,6 +901,28 @@ def _log_report(cfg: Config, report: RunReport, box: gmail.Gmail) -> None:
         log.error("Passage arrêté avant la fin : %s", report.stopped)
 
 
+def dossier_lines(cfg: Config, events: DossierEvents | None) -> list[str]:
+    """Ce qui s'est passé pour les dossiers Claude pendant le passage."""
+    if events is None:
+        return []
+
+    def name(label_id: str) -> str:
+        label = cfg.by_id.get(label_id)
+        return label.name if label else label_id
+
+    lines = [f"dossier Claude en attente pour {name(i)}" for i in events.queued]
+    lines += [f"Claude appelé pour {name(i)}" for i in events.called]
+    lines += [f"proposition pour {name(i)} en vérification" for i in events.verifying]
+    lines += [f"proposition de Claude appliquée à {name(i)}" for i in events.applied]
+    lines += [f"proposition pour {name(i)} refusée ({why})" for i, why in events.refused]
+    lines += [f"réponse de Claude pour {name(i)} rejetée ({why})" for i, why in events.rejected]
+    if events.failures:
+        lines.append(f"{events.failures} appel(s) à Claude en échec")
+    if events.budget_blocked:
+        lines.append("budget Claude du mois atteint")
+    return lines
+
+
 def _print_run(cfg: Config, report: RunReport) -> None:
     total = report.total
 
@@ -780,7 +930,14 @@ def _print_run(cfg: Config, report: RunReport) -> None:
         return f"{100 * count / total:5.1f} %" if total else "    –"
 
     typer.echo("")
-    details = [f"{total} mails triés", f"{report.new} nouveaux", f"{report.changed} modifiés"]
+    # « vérifiés » : un mail repris de la base n'est pas « trié » de nouveau (spec v2).
+    details = [
+        f"{total} mails vérifiés",
+        f"{report.asked} envoyé{'s' if report.asked > 1 else ''} à Jev",
+        f"{report.changed} modifié{'s' if report.changed > 1 else ''}",
+    ]
+    if report.new:
+        details.append(f"{report.new} nouveau{'x' if report.new > 1 else ''}")
     if report.skipped:
         details.append(f"{report.skipped} ignorés")
     if report.corrections:
@@ -797,6 +954,27 @@ def _print_run(cfg: Config, report: RunReport) -> None:
     if deferred:
         details.append(f"{deferred} laissés pour plus tard")
     typer.echo(" · ".join(details))
+    learned = []
+    if report.deletions:
+        learned.append(f"{report.deletions} suppression(s) apprise(s) pour 🗑️ Deletable")
+    if report.restored:
+        learned.append(f"{report.restored} restaurée(s)")
+    if report.learned_changes:
+        mails = sum(report.learned_mails.values())
+        learned.append(
+            f"{len(report.learned_changes)} seuil(s) appris modifié(s), {mails} mail(s) changé(s)"
+        )
+    for label_id, count in sorted(report.quarantined.items()):
+        label = cfg.by_id.get(label_id)
+        learned.append(
+            f"{count} corrections sur {label.name if label else label_id} en quarantaine "
+            "(`mailsort corrections release` pour les libérer)"
+        )
+    learned += dossier_lines(cfg, report.dossiers)
+    for line in report.upgrade:
+        typer.echo(f"Nouvelle version : {line}")
+    if learned:
+        typer.echo("Apprentissage : " + " · ".join(learned))
     typer.echo(
         f"Jev : {report.jev_calls} appel(s) · {report.input_tokens} tokens · "
         f"{jev.cost_usd(report.input_tokens):.4f} $"
@@ -910,6 +1088,18 @@ def _print_dry_run(cfg: Config, report: DryRunReport) -> None:
     )
     typer.echo(f"  {'Total trié':<28} {total:>6}")
     typer.echo("Un mail peut avoir plusieurs labels : la somme des lignes dépasse le total.")
+    if report.learned_mails:
+        names = {label.id: label.name for label in cfg.labels}
+        changes = ", ".join(
+            f"{key[0]}{names.get(key[1:], key[1:])} {count}"
+            for key, count in sorted(report.learned.items(), key=lambda kv: (kv[0][1:], kv[0]))
+        )
+        typer.echo(
+            f"\nApprentissage : {report.learned_mails} mail(s) aux labels différents de ceux des"
+            f" seuils par défaut ({changes}). Détail : colonne « learned » du CSV."
+        )
+    else:
+        typer.echo("\nApprentissage : aucun mail ne change par rapport aux seuils par défaut.")
     for message_id, error in report.errors[:5]:
         typer.echo(f"Erreur sur {message_id} : {error}", err=True)
     if len(report.errors) > 5:
@@ -959,8 +1149,8 @@ def eval_(
         typer.Option(
             "--compare",
             "-c",
-            help="Paire « Nom du label Gmail=id_du_label » (répétable). Par défaut : "
-            "« 💳 Paiements=payments » et « 📦 Réceptions=deliveries ».",
+            help="Paire « Nom du label Gmail=id_du_label » (répétable) : compare aussi le "
+            "classement à un label Gmail existant. Par défaut : aucune.",
         ),
     ] = None,
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Ne pas demander confirmation.")] = False,
@@ -984,6 +1174,7 @@ def eval_(
                 evaluation = Evaluation(
                     box, client, db, cfg, pairs, user_addresses=_user_addresses()
                 )
+                _catch_up_senders(evaluation.dry)
                 messages = evaluation.messages_to_classify()
                 to_ask = evaluation.dry.uncached_count(messages)
                 if messages:
@@ -997,6 +1188,8 @@ def eval_(
                     report = evaluation.classify(progress=advance)
                 results = evaluation.compare()
                 _print_eval(cfg, box, results, show)
+                agreement = corrections_agreement(db, cfg, evaluation.dry.fingerprints)
+                _print_corrections_agreement(cfg, box, agreement, show)
             except (gmail.GmailError, jev.JevError) as exc:
                 _fail(str(exc))
     except AlreadyRunning as exc:
@@ -1038,6 +1231,56 @@ def _print_eval(cfg: Config, box: gmail.Gmail, results: list, show: int) -> None
                 typer.echo(f"    {_describe(box, message_id)}")
             if len(ids) > show:
                 typer.echo(f"    … et {len(ids) - show} autre(s)")
+
+
+def _percent(part: int, whole: int) -> str:
+    return f"{100 * part / whole:.1f} %" if whole else "–"
+
+
+def _print_corrections_agreement(
+    cfg: Config, box: gmail.Gmail, result: CorrectionsAgreement, show: int
+) -> None:
+    """Accord avec les corrections d'Alexis (spec v2), seuils par défaut puis appris."""
+    total = result.corrections
+    typer.echo(
+        f"\nAccord avec tes corrections : {total} correction(s) sur {result.mails} mail(s)"
+        " (chaque mail corrigé est mis de côté à tour de rôle : ce qui est appris pour lui "
+        "vient seulement des autres corrections)"
+    )
+    if result.skipped:
+        typer.echo(f"  {result.skipped} mail(s) corrigé(s) sans notes à jour, non comptés.")
+    if not total:
+        typer.echo("  Aucune correction à comparer.")
+    else:
+        typer.echo(
+            f"  Seuils par défaut : {result.default_ok}/{total} "
+            f"({_percent(result.default_ok, total)})"
+        )
+        typer.echo(
+            f"  Avec l'apprentissage : {result.learned_ok}/{total} "
+            f"({_percent(result.learned_ok, total)})"
+        )
+        typer.echo(f"\n  {'Label':<30} {'corrections':>11}  {'défaut':>7}  {'appris':>7}")
+        for label_id, item in sorted(result.labels.items(), key=lambda kv: -kv[1].corrections):
+            label = cfg.by_id.get(label_id)
+            name = label.name if label else label_id
+            typer.echo(
+                f"  {name:<30} {item.corrections:>11}  {item.default_ok:>7}  {item.learned_ok:>7}"
+            )
+    names = {label.id: label.name for label in cfg.labels}
+    changed = result.uncorrected_changed
+    detail = ", ".join(
+        f"{key[0]}{names.get(key[1:], key[1:])} {count}"
+        for key, count in sorted(result.changes.items(), key=lambda kv: (kv[0][1:], kv[0]))
+    )
+    typer.echo(
+        f"\nMails non corrigés que l'apprentissage change : {len(changed)} sur "
+        f"{result.uncorrected}" + (f" ({detail})" if detail else "")
+    )
+    for message_id in changed[:show]:
+        typer.echo(f"    {_describe(box, message_id)}")
+    if len(changed) > show:
+        typer.echo(f"    … et {len(changed) - show} autre(s)")
 
 
 @app.command()
@@ -1196,18 +1439,28 @@ def _print_classification(cfg: Config, summary: MailSummary, result: jev.Classif
         typer.echo(f"🤔 To Review : {landmark}")
 
 
-@app.command()
+@corrections_app.callback(invoke_without_command=True)
 def corrections(
+    ctx: typer.Context,
     show: Annotated[
         int, typer.Option("--show", help="Corrections affichées par label (avec objet).")
     ] = 10,
+    summary: Annotated[
+        bool,
+        typer.Option("--summary", help="Synthèse : labels les plus corrigés, et dans quel sens."),
+    ] = False,
     config: ConfigPath = Path("labels.yaml"),
 ) -> None:
     """Liste les corrections manuelles par label, avec la probabilité donnée par Jev."""
+    if ctx.invoked_subcommand is not None:
+        return
     cfg = _load_config(config)
     db_path = _db_path()
     if not db_path.exists():
         typer.echo("Aucune base : aucun passage n'a encore eu lieu.")
+        return
+    if summary:
+        _corrections_summary(cfg, db_path)
         return
     with Database.open(db_path) as db:
         grouped = db.corrections_by_label()
@@ -1234,6 +1487,432 @@ def corrections(
             typer.echo(f"  {item.corrected_at[:10]}  {action} Jev {probability:>4}  {where}")
         if len(items) > show:
             typer.echo(f"  … et {len(items) - show} autre(s)")
+
+
+def _corrections_summary(cfg: Config, db_path: Path) -> None:
+    """Synthèse des corrections (plan J3, 3.6.2), sans Gmail ni Jev : labels les plus corrigés et
+    dans quel sens, suppressions comptées à part, paires autorisées chez 2 à 4 expéditeurs."""
+    try:
+        db = Database.open_readonly(db_path)
+    except RuntimeError as exc:
+        _fail(f"Synthèse indisponible : {exc}.")
+        return
+    with db:
+        rows = db.learning_rows()
+        knowledge = _knowledge(db, cfg)
+    if not rows:
+        typer.echo("Aucune correction enregistrée.")
+        return
+    by_label: dict[str, Counter[str]] = {}
+    for row in rows:
+        counts = by_label.setdefault(row.label_id, Counter())
+        if row.quarantined:
+            counts["quarantine"] += 1
+        elif row.source == "trash":
+            counts["trash"] += 1
+        else:
+            counts[row.action] += 1
+    typer.echo(f"{len(rows)} correction(s) en vigueur\n")
+    typer.echo(f"  {'Label':<32} {'total':>6} {'ajouts':>7} {'retraits':>9} {'corbeille':>10}")
+    for label_id, counts in sorted(by_label.items(), key=lambda kv: -sum(kv[1].values())):
+        label = cfg.by_id.get(label_id)
+        name = label.name if label else f"{label_id} (retiré)"
+        line = (
+            f"  {name:<32} {sum(counts.values()):>6} {counts['added']:>7} "
+            f"{counts['removed']:>9} {counts['trash']:>10}"
+        )
+        if counts["quarantine"]:
+            line += f"   dont {counts['quarantine']} en quarantaine"
+        typer.echo(line)
+    typer.echo(
+        "\nAjout : tu as posé le label ; retrait : tu l'as enlevé ; corbeille : mail trié mis à la"
+        " corbeille (acceptation de 🗑️ Deletable)."
+    )
+    partial = sorted(
+        (pair, count) for pair, count in knowledge.pair_senders.items() if 2 <= count < 5
+    )
+    if partial:
+        typer.echo("\nPaires interdites autorisées chez 2 à 4 expéditeurs (partout à partir de 5)")
+        for (a, b), count in partial:
+            typer.echo(f"  {cfg.by_id[a].name} + {cfg.by_id[b].name} : {count} expéditeurs")
+
+
+def sender_level(sender: str) -> tuple[str, str]:
+    """Niveau d'un expéditeur donné en ligne de commande : « adresse|nom » (nom affiché),
+    adresse, ou domaine."""
+    key = sender.strip().casefold()
+    if "|" in key:
+        return key, "name"
+    if "@" in key:
+        return key, "address"
+    return key, "domain"
+
+
+@learned_app.command("ignore")
+def learned_ignore(
+    sender: Annotated[
+        str,
+        typer.Argument(help="Domaine (exemple.fr), adresse, ou « adresse|nom affiché »."),
+    ],
+    config: ConfigPath = Path("labels.yaml"),
+) -> None:
+    """Exclut un expéditeur de l'apprentissage : ses corrections restent verrouillées sur ses
+    mails, mais ne créent aucun seuil appris et ne servent pas à l'étape 1 des types ; ses
+    notes de Claude sont désactivées. Effet au prochain passage."""
+    _load_config(config)
+    key, level = sender_level(sender)
+    setup_logging()
+    try:
+        with run_lock(_db_path()), Database.open(_db_path()) as db, db.transaction():
+            added = db.ignore_sender(key, level)
+    except AlreadyRunning as exc:
+        _fail(str(exc))
+        return
+    if not added:
+        typer.echo(f"{key} est déjà ignoré.")
+        return
+    log.info("Expéditeur ignoré par l'apprentissage : %s (%s).", key, level)
+    typer.echo(
+        f"{key} ({ {'domain': 'domaine', 'address': 'adresse', 'name': 'nom affiché'}[level] })"
+        " ignoré : pris en compte au prochain passage. `mailsort learned unignore` pour revenir."
+    )
+
+
+@learned_app.command("unignore")
+def learned_unignore(
+    sender: Annotated[str, typer.Argument(help="Expéditeur ignoré à réintégrer.")],
+    config: ConfigPath = Path("labels.yaml"),
+) -> None:
+    """Réintègre un expéditeur dans l'apprentissage, à partir de ses corrections existantes."""
+    _load_config(config)
+    key, _ = sender_level(sender)
+    setup_logging()
+    try:
+        with run_lock(_db_path()), Database.open(_db_path()) as db, db.transaction():
+            removed = db.unignore_sender(key)
+    except AlreadyRunning as exc:
+        _fail(str(exc))
+        return
+    if not removed:
+        typer.echo(f"{key} n'était pas ignoré.")
+        return
+    log.info("Expéditeur réintégré dans l'apprentissage : %s.", key)
+    typer.echo(f"{key} réintégré : ses corrections comptent de nouveau au prochain passage.")
+
+
+@learned_app.command("thresholds")
+def learned_thresholds(config: ConfigPath = Path("labels.yaml")) -> None:
+    """Seuils appris par expéditeur et par label, expéditeurs incohérents et paires
+    autorisées. Calculés à partir des corrections en base, sans Jev ni Gmail ; ne prend pas le
+    verrou."""
+    cfg = _load_config(config)
+    db_path = _db_path()
+    if not db_path.exists():
+        typer.echo("Aucune base : aucun passage n'a encore eu lieu.")
+        return
+    try:
+        db = Database.open_readonly(db_path)
+    except RuntimeError as exc:
+        _fail(f"Seuils indisponibles : {exc}.")
+        return
+    with db:
+        knowledge = _knowledge(db, cfg)
+    if not knowledge.entries and not knowledge.pair_exceptions:
+        typer.echo("Rien d'appris pour l'instant : aucun seuil ne diffère du seuil par défaut.")
+        return
+    levels = {"domain": "domaine", "address": "adresse", "name": "nom affiché"}
+    for label in cfg.labels:
+        entries = [e for e in knowledge.entries if e.label_id == label.id]
+        if not entries:
+            continue
+        typer.echo(f"\n{label.name} (par défaut {entry_value(entries[0].default)})")
+        for entry in entries:
+            if entry.status == "incoherent":
+                state = "incohérent (seuil par défaut)"
+                if knowledge.resolved_by_neighbors(entry):
+                    state += ", réglé par les mails corrigés proches"
+            else:
+                state = entry_value(entry.threshold)
+                if entry.status == "saturated":
+                    state += " (seuil saturé)"
+            typer.echo(
+                f"  {entry.sender:<40} {levels[entry.level]:<12} {state:<30} "
+                f"{entry.corrections} correction(s)"
+            )
+    if knowledge.pair_exceptions:
+        typer.echo("\nPaires interdites autorisées")
+        for a, b, sender in sorted(knowledge.pair_exceptions):
+            where = "partout" if sender == "*" else sender
+            typer.echo(f"  {cfg.by_id[a].name} + {cfg.by_id[b].name} : {where}")
+
+
+def _knowledge(db: Database, cfg: Config) -> Knowledge:
+    """Ce qui est appris, calculé comme le ferait un passage (descriptions et notes apprises
+    comprises), sans Jev ni Gmail."""
+    model = os.environ.get("JEV_MODEL") or jev.DEFAULT_MODEL
+    learned = Learned.load(db, cfg)
+    effective = learned.effective_config(cfg)
+    fingerprints = QuestionFingerprints(
+        jev.stored_fingerprints(effective, model), effective, learned
+    )
+    return Knowledge.build(LearningData.load(db), effective, fingerprints)
+
+
+@learned_app.command("notes")
+def learned_notes(config: ConfigPath = Path("labels.yaml")) -> None:
+    """Descriptions apprises et notes d'expéditeur (proposées par Claude, vérifiées par Jev),
+    et dossiers Claude en cours. Ne prend pas le verrou."""
+    cfg = _load_config(config)
+    db_path = _db_path()
+    if not db_path.exists():
+        typer.echo("Aucune base : aucun passage n'a encore eu lieu.")
+        return
+    try:
+        db = Database.open_readonly(db_path)
+    except RuntimeError as exc:
+        _fail(f"Notes indisponibles : {exc}.")
+        return
+    with db:
+        learned = Learned.load(db, cfg)
+        dossiers = db.dossiers()
+    if not learned.versions and not dossiers:
+        typer.echo("Rien d'appris par Claude pour l'instant.")
+        return
+    for label_id, version in sorted(learned.versions.items()):
+        label = cfg.by_id.get(label_id)
+        typer.echo(
+            f"\n{label.name if label else label_id} — version {version.version} "
+            f"({version.origin}, {_when(version.created_at)})"
+        )
+        if version.description:
+            state = " (abandonnée : labels.yaml a changé)" if label_id in learned.stale else ""
+            typer.echo(f"  Description{state} : {version.description}")
+        for sender, note in sorted(version.sender_notes.items()):
+            typer.echo(f"  Note pour {sender} : {note}")
+    waiting = [d for d in dossiers if d.status in ("queued", "verifying")]
+    if waiting:
+        typer.echo("\nDossiers en cours")
+        for d in waiting:
+            state = "en attente" if d.status == "queued" else "en vérification"
+            typer.echo(f"  n°{d.id} {d.label_id} : {state} depuis le {_when(d.opened_at)}")
+
+
+@learned_app.command("propose")
+def learned_propose(
+    label: Annotated[str, typer.Argument(help="Label pour lequel jouer un dossier Claude.")],
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Envoyer le dossier même si aucun ne s'ouvrirait."),
+    ] = False,
+    no_verify: Annotated[
+        bool, typer.Option("--no-verify", help="Appeler Claude sans vérifier par Jev.")
+    ] = False,
+    max_mails: Annotated[
+        int | None,
+        typer.Option("--max-mails", help="Mails notés par Jev au plus pour la vérification."),
+    ] = None,
+    show: Annotated[
+        bool, typer.Option("--show", help="Afficher le dossier envoyé à Claude.")
+    ] = False,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Ne pas demander confirmation.")] = False,
+    config: ConfigPath = Path("labels.yaml"),
+) -> None:
+    """Joue un dossier Claude à blanc (plan J3, 3.5) : vrai appel à Claude, contrôles, puis
+    vérification par Jev, sans rien enregistrer ni modifier dans Gmail. À lancer sur une copie
+    de la base."""
+    cfg = _load_config(config)
+    if label not in cfg.by_id:
+        _fail(f"Label inconnu dans labels.yaml : {label}")
+    claude = _claude_client()
+    if claude is None:
+        _fail("ANTHROPIC_API_KEY manquante : la renseigner dans .env.")
+        return
+    if not yes and _interactive():
+        typer.confirm(
+            "Ceci appelle Claude (quelques centimes) puis Jev pour la vérification "
+            "(≈ 0,20 $ pour 1 000 mails). Continuer ?",
+            abort=True,
+        )
+    box = _connect_gmail(authorize_if_missing=True)
+    client = _jev_client()
+    db_path = _db_path()
+    try:
+        with run_lock(db_path), client, Database.open(db_path) as db:
+            dry = DryRun(box, client, db, cfg, user_addresses=_user_addresses())
+            _catch_up_senders(dry)
+            work = DossierWork(dry, claude)  # type: ignore[arg-type]
+            typer.echo("Dossier à blanc : rien n'est enregistré ni modifié dans Gmail.")
+            try:
+                with _progress(len(db.message_ids("done")), "Vérification par Jev") as advance:
+                    bar = getattr(advance, "bar", None)
+                    result = work.rehearse(
+                        label,
+                        force=force,
+                        verify=not no_verify,
+                        max_mails=max_mails,
+                        on_mail=advance,
+                        on_plan=(lambda total: setattr(bar, "length", total)) if bar else None,
+                    )
+            except ValueError as exc:
+                _fail(str(exc))
+                return
+            except (ClaudeError, gmail.GmailError, jev.JevError) as exc:
+                _fail(str(exc))
+                return
+    except AlreadyRunning as exc:
+        _fail(str(exc))
+        return
+    _print_rehearsal(cfg, result, show)
+
+
+def _print_rehearsal(cfg: Config, result: Rehearsal, show: bool) -> None:
+    name = cfg.by_id[result.label_id].name
+    kind = "note seulement" if result.kind == "note_only" else "description et notes"
+    typer.echo(f"\nDossier {name} ({kind}) : {result.mails} mail(s) envoyés à Claude.")
+    typer.echo(
+        "Expéditeurs incohérents : " + (", ".join(result.senders) if result.senders else "aucun")
+    )
+    if show:
+        typer.echo("─" * 60)
+        typer.echo(result.dossier)
+        typer.echo("─" * 60)
+    answer = result.answer
+    if answer is None:
+        return
+    typer.echo(
+        f"Claude ({answer.model}) : {answer.input_tokens} + {answer.output_tokens} tokens, "
+        f"{answer.cost_usd:.4f} $"
+    )
+    proposal = answer.proposal
+    typer.echo(f"Raisonnement : {proposal.get('reasoning', '')}")
+    typer.echo(f"Description proposée : {proposal.get('description') or 'aucune'}")
+    for item in proposal.get("sender_notes") or []:
+        typer.echo(f"Note pour {item.get('sender')} : {item.get('note')}")
+    examined = result.examined
+    if examined is not None and examined.status is not None:
+        state = "rejetée" if examined.status == "rejected" else "sans suite"
+        typer.echo(f"Proposition {state} : {examined.reason}")
+        return
+    verdict = result.verdict
+    if verdict is None:
+        typer.echo("Contrôles passés ; vérification par Jev non demandée.")
+        return
+    typer.echo(
+        f"Vérification par Jev : {result.jev_mails} mail(s), "
+        f"{jev.cost_usd(result.jev_tokens):.4f} $"
+        + ("" if result.complete else " (partielle : --max-mails atteint)")
+    )
+    typer.echo(
+        f"  Mails corrigés justes : {verdict.right_old} avant, {verdict.right_new} avec la "
+        f"proposition (sur {verdict.corrected})"
+    )
+    if verdict.became_wrong:
+        typer.echo(f"  Justes qui deviendraient faux : {', '.join(verdict.became_wrong)}")
+    typer.echo(f"  Mails non corrigés changés : {verdict.changed} sur {verdict.uncorrected}")
+    for message_id, change in verdict.changed_mails[:30]:
+        sender, subject = result.headers.get(message_id, ("", ""))
+        typer.echo(f"    {message_id}  {change:<14} {sender[:30]:<30}  {subject[:60]}")
+    if len(verdict.changed_mails) > 30:
+        typer.echo(f"    … et {len(verdict.changed_mails) - 30} autre(s)")
+    typer.echo(
+        "Décision : "
+        + ("adoptée" if result.refusal is None else f"refusée ({result.refusal})")
+        + " — rien n'est appliqué à blanc."
+    )
+
+
+@learned_app.command("rollback")
+def learned_rollback(
+    label: Annotated[str, typer.Argument(help="Label dont annuler la dernière version apprise.")],
+    config: ConfigPath = Path("labels.yaml"),
+) -> None:
+    """Revient à la version précédente apprise pour ce label (description et notes de Claude
+    seulement). Aucun dossier ne se rouvre sur ce label sans nouvelles corrections."""
+    cfg = _load_config(config)
+    if label not in cfg.by_id:
+        _fail(f"Label inconnu dans labels.yaml : {label}")
+    setup_logging()
+    db_path = _db_path()
+    try:
+        with run_lock(db_path), Database.open(db_path) as db:
+            versions = db.label_versions(label)
+            active = [v for v in versions if v.status == "active"]
+            if not active:
+                typer.echo(f"Rien à annuler : aucune version apprise active pour {label}.")
+                return
+            current = active[0]
+            earlier = [
+                v for v in versions if v.version < current.version and v.origin != "rollback"
+            ]
+            previous = earlier[-1] if earlier else None
+            knowledge = _knowledge(db, cfg)
+            points = [p for p in knowledge.usable if p.label_id == label]
+            with db.transaction():
+                db.add_version(
+                    label,
+                    description=previous.description if previous else None,
+                    sender_notes=previous.sender_notes if previous else {},
+                    base_fingerprint=previous.base_fingerprint
+                    if previous
+                    else current.base_fingerprint,
+                    origin="rollback",
+                )
+                db.set_state(ROLLBACK_STATE.format(label=label), corrections_fingerprint(points))
+            export_yaml(db, cfg, learned_yaml_path())
+    except AlreadyRunning as exc:
+        _fail(str(exc))
+        return
+    target = f"version {previous.version}" if previous else "labels.yaml"
+    log.info("Rollback de %s : retour à %s.", label, target)
+    typer.echo(
+        f"{cfg.by_id[label].name} : retour à {target}. Les mails concernés seront renotés par Jev"
+        " aux prochains passages."
+    )
+
+
+def entry_value(value: float) -> str:
+    return f"{value:.2f}".replace(".", ",")
+
+
+@corrections_app.command("release")
+def corrections_release(
+    label: Annotated[
+        str | None,
+        typer.Argument(help="Label dont libérer la quarantaine (par défaut : tous)."),
+    ] = None,
+    config: ConfigPath = Path("labels.yaml"),
+) -> None:
+    """Libère les corrections en quarantaine (v2.1, correction 10) : c'étaient de vraies
+    corrections, elles sont apprises au prochain passage."""
+    cfg = _load_config(config)
+    if label is not None and label not in cfg.by_id:
+        _fail(f"Label inconnu dans labels.yaml : {label}")
+    setup_logging()
+    db_path = _db_path()
+    monitor = Monitor.from_env()
+    try:
+        with run_lock(db_path), Database.open(db_path) as db, db.transaction():
+            released = db.release_quarantine(label)
+            quarantines = json.loads(db.get_state(QUARANTINE_STATE) or "{}")
+            opened = _open_alerts(db)
+            for label_id in released:
+                quarantines.pop(label_id, None)
+                key = f"quarantine:{label_id}"
+                if key in opened:
+                    monitor.resolve(key)
+                    opened.discard(key)
+            db.set_state(QUARANTINE_STATE, json.dumps(quarantines))
+            db.set_state(OPEN_ALERTS_STATE, json.dumps(sorted(opened)))
+    except AlreadyRunning as exc:
+        _fail(str(exc))
+    if not released:
+        typer.echo("Aucune correction en quarantaine.")
+        return
+    for label_id, count in released.items():
+        name = cfg.by_id[label_id].name if label_id in cfg.by_id else label_id
+        log.info("Quarantaine libérée : %d correction(s) sur %s.", count, label_id)
+        typer.echo(f"{name} : {count} correction(s) libérée(s).")
+    typer.echo("Elles seront apprises au prochain passage.")
 
 
 @labels_app.command("check")
@@ -1417,6 +2096,10 @@ def status(config: ConfigPath = Path("labels.yaml")) -> None:
         counts = db.message_counts()
         corrections = db.corrections_count()
         text_size = db.corrections_size()
+        learned_rows = db.learned_thresholds()
+        dossiers = db.dossiers()
+        versions = db.active_versions()
+        quarantined = db.quarantined_counts()
         intents = len(db.pending_intents())
         open_alerts = sorted(json.loads(db.get_state(OPEN_ALERTS_STATE) or "[]"))
         jev_passes = int(db.get_state("jev_failed_passes") or 0)
@@ -1455,6 +2138,36 @@ def status(config: ConfigPath = Path("labels.yaml")) -> None:
             f"Écritures interrompues : {intents} mail(s), remis d'accord au prochain passage"
         )
     typer.echo(f"Corrections : {corrections} (texte gardé : {_size(text_size)})")
+    if quarantined:
+        typer.echo(
+            "Quarantaine : "
+            + ", ".join(f"{label} {count}" for label, count in quarantined.items())
+            + " (`mailsort corrections release` pour les libérer)"
+        )
+    incoherent = sum(1 for row in learned_rows if row["status"] == "incoherent")
+    learned_line = f"Seuils appris : {len(learned_rows) - incoherent}"
+    if incoherent:
+        learned_line += f", {incoherent} expéditeur(s) incohérent(s)"
+    if ok is not None:
+        learned_stats = (ok.get("stats") or {}).get("learned") or {}
+        if learned_stats.get("changed"):
+            learned_line += (
+                f" ; {learned_stats['changed']} modifié(s) au dernier passage, "
+                f"{learned_stats.get('mails', 0)} mail(s) changé(s)"
+            )
+    typer.echo(learned_line)
+    applied = [d for d in dossiers if d.status == "applied"]
+    queued = sum(1 for d in dossiers if d.status == "queued")
+    verifying = sum(1 for d in dossiers if d.status == "verifying")
+    claude_line = (
+        f"Claude : {len(applied)} changement(s) appliqué(s)"
+        + (f" (dernier le {_when(applied[-1].closed_at)})" if applied else "")
+        + f", {sum(1 for v in versions.values() if v.description or v.sender_notes)}"
+        f" label(s) avec une description ou des notes apprises ; dossiers : {queued} en"
+        f" attente, {verifying} en vérification ; dépense du mois {spend.claude:.2f} $ sur"
+        f" {limits.claude_monthly_budget_usd:g} $"
+    )
+    typer.echo(claude_line)
     backups = list_backups(db_path)
     if backups:
         total = sum(b.stat().st_size for b in backups)
@@ -1466,3 +2179,4 @@ def status(config: ConfigPath = Path("labels.yaml")) -> None:
     else:
         typer.echo("Sauvegardes : aucune")
     typer.echo(f"Alertes ouvertes : {', '.join(open_alerts) if open_alerts else 'aucune'}")
+    typer.echo(f"Liste des suffixes publics : version {psl_version()}")

@@ -64,7 +64,7 @@ Exemple : une facture d'un opérateur notée 0,43 et ajoutée à 💳 Payments d
 8. une quarantaine libérée (`mailsort corrections release`, v2.1 correction 10) ;
 9. une correction supprimée pour libérer de la place (v2.1 correction 6).
 
-Sans aucun de ces cas, rien n'est recalculé. L'application des seuils aux mails, elle, continue de tourner à chaque passage, sans appel à Jev.
+Sans aucun de ces cas, rien n'est recalculé. L'application des seuils aux mails, elle, continue de tourner à chaque passage, sans appel à Jev. En pratique, le calcul complet est refait à chaque passage : il ne coûte rien et, le seuil ne dépendant que des corrections et des notes, il donne exactement le même résultat. Seuls les couples dont le seuil change sont enregistrés et écrits dans le journal. Les corrections d'un passage s'appliquent aux autres mails de l'expéditeur dès la fin de ce même passage.
 
 ## Expéditeur et cas des types
 
@@ -73,7 +73,7 @@ Sans aucun de ces cas, rien n'est recalculé. L'application des seuils aux mails
 Le programme regroupe les mails par expéditeur pour apprendre. Il regroupe le plus largement possible, et ne sépare que lorsque les corrections d'Alexis prouvent qu'il le faut.
 
 1. **Le domaine principal, par défaut.** Toutes les adresses d'un domaine forment un seul expéditeur, sous-domaines compris (`notifications.exemple.fr` et `exemple.fr`). Le domaine principal est trouvé avec la liste officielle des suffixes publics (Public Suffix List, tenue par Mozilla) : `impots.gouv.fr` est un domaine à part entière, pas un sous-domaine de `gouv.fr`. La liste est embarquée dans le programme (avec sa mention de licence), sans aucun téléchargement pendant un passage ; elle est mise à jour par une nouvelle version du programme.
-2. **Messageries grand public** (liste en config : `gmail.com`, `outlook.fr`, `icloud.com`…) : chaque adresse complète est toujours un expéditeur à part.
+2. **Messageries grand public** (liste en config : `learning.consumer_domains`, avec par défaut `gmail.com`, `outlook.fr`, `icloud.com`…) : chaque adresse complète est toujours un expéditeur à part. Leurs adresses ne sont pas « nettoyées » des suites aléatoires, seulement de la partie `+…`.
 3. **Séparation à la demande, label par label.** Si les corrections d'un expéditeur se croisent sur un label, le programme sépare, pour ce label seulement :
    1. d'abord par **adresse** ;
    2. si la contradiction reste chez une même adresse (une plateforme qui envoie pour plusieurs marchands), par **nom affiché**.
@@ -101,7 +101,7 @@ Pour choisir les types d'un mail, le programme essaie deux étapes, dans l'ordre
 
 1. Le programme regarde les mails du **même domaine** (tout le domaine, quelle que soit la séparation ; pour une messagerie grand public, la même adresse) dont Alexis a corrigé au moins un type, après leur premier traitement. Les profils de Jev séparent déjà les sortes de mails.
 2. Il mesure la distance entre le profil du nouveau mail et celui de chaque mail corrigé : la moitié de la somme des écarts, option par option. 0 = profils identiques, 1 = rien en commun.
-3. Un mail corrigé est **proche** si la distance est au plus de 0,15 (réglable : `types.neighbor_max_distance`).
+3. Un mail corrigé est **proche** si la distance est au plus de 0,15 (réglable : `learning.neighbor_max_distance`).
 4. S'il y a au moins un mail proche, le nouveau mail reçoit exactement les types qu'Alexis a laissés sur le mail proche **corrigé le plus récemment**, y compris « aucun type ». L'étape 2 n'a pas lieu.
 5. Sinon, le programme passe à l'étape 2.
 
@@ -197,6 +197,8 @@ Un expéditeur incohérent peut être un cas isolé. Mais **dès que 2 expédite
    La proposition est appliquée seulement si les trois conditions sont réunies : elle est juste sur plus de mails corrigés que l'ancienne version ; **aucun mail juste ne devient faux** ; elle change les labels de moins de 10 % des mails non corrigés et de moins de 100 mails (`claude.max_impact_ratio`, `claude.max_impact_mails`). Si elle est appliquée, la notation faite pendant la vérification devient la notation définitive.
 6. **Application.** La proposition retenue est enregistrée en base, puis exportée dans `labels.learned.yaml`, jamais dans `labels.yaml`, qui reste le fichier d'Alexis. Le label change d'empreinte. Les notes obtenues pendant la vérification deviennent les notes définitives, sans nouvel appel à Jev, et les seuils appris sont recalculés avec elles.
 7. **Refus.** Une proposition qui ne passe pas la vérification est écrite dans le journal avec ses chiffres. Le dossier ne sera rouvert que si les corrections de ce label changent (voir Détection).
+
+**Précisions de mise en œuvre (plan J3, 3.5).** Les réglages des dossiers forment la section facultative `claude` de `labels.yaml` : `min_senders` (2), `note_only_min_corrections` (4), `days_between_calls` (7), `max_impact_ratio` (0,10), `max_impact_mails` (100), `down_after_failures` (3). Un appel en échec (réseau, 5xx, clé refusée) laisse le dossier dans la file et compte pour l'alerte `claude-down` ; un refus de Claude pour raison de sécurité clôt le dossier, sans nouvel essai avant de nouvelles corrections. La sortie structurée garantit le format ; le repli côté serveur de l'API (`fallbacks: "default"`) peut faire répondre un autre modèle Sonnet sur certains refus, et le coût est compté au prix du modèle qui a répondu. Quand la proposition ne change que des notes, la vérification ne porte que sur les mails des expéditeurs dont la note change. Une note proposée remplace la note en place pour les expéditeurs du dossier ; celles des autres expéditeurs sont gardées. Si la version en place change pendant une vérification étalée, la vérification repart de zéro.
 
 **Contrôles automatiques de la réponse.** Avant même la vérification par Jev, une réponse de Claude est rejetée, et le rejet journalisé, si :
 
@@ -333,10 +335,11 @@ Toutes les commandes se lancent sur le VPS, où vivent la base et tout ce qui es
 | `mailsort learned thresholds` | Liste les seuils appris, par expéditeur et par label |
 | `mailsort learned notes` | Liste les descriptions apprises et les notes d'expéditeur |
 | `mailsort learned rollback <label>` | Revient à la version précédente apprise pour ce label (description et notes de Claude uniquement) |
+| `mailsort learned propose <label>` | Joue un dossier à blanc : vrai appel à Claude, contrôles et vérification par Jev, sans rien enregistrer ni écrire dans Gmail (`--force` pour un label sans dossier, `--no-verify`, `--max-mails`, `--show`). Sert à essayer l'appel sur une copie de la base |
 | `mailsort learned ignore <expéditeur>` | Exclut un expéditeur (domaine, adresse ou nom affiché) de l'apprentissage : ses corrections restent verrouillées, mais ne créent aucun seuil appris et ne servent pas à l'étape 1 des types ; ses notes de Claude sont désactivées. Sortie de secours, par exemple pour des corrections faites pour une raison passagère. |
 | `mailsort learned unignore <expéditeur>` | Réintègre un expéditeur dans l'apprentissage, à partir de ses corrections existantes |
 | `mailsort corrections --summary` | Synthèse : labels les plus corrigés, et dans quel sens |
-| `mailsort eval` | Accord avec les corrections d'Alexis, avec les seuils par défaut puis avec les seuils appris |
+| `mailsort eval` | Accord avec les corrections d'Alexis, avec les seuils par défaut puis avec les seuils appris. Chaque mail corrigé est mis de côté à tour de rôle (ce qui est appris pour lui vient seulement des autres corrections), et les mails non corrigés que l'apprentissage changerait sont comptés |
 
 ## Suppressions et 🗑️ Deletable
 
@@ -363,7 +366,7 @@ Un mail qu'Alexis met à la corbeille compte comme une **acceptation de 🗑️ 
 
 ## Paires interdites posées à la main
 
-Quand Alexis pose lui-même les deux types d'une paire interdite (💳 Payments + 📦 Deliveries, 📰 Newsletters + 📣 Marketing, 🔁 Subscriptions & Services + 💳 Payments), le programme en tire une leçon par niveaux.
+Quand Alexis pose lui-même les deux types d'une paire interdite (💳 Payments + 📦 Deliveries, 📰 Newsletters + 📣 Marketing ; 🔁 Subscriptions & Services + 💳 Payments n'est plus interdite depuis le 30/11), le programme en tire une leçon par niveaux.
 
 | Niveau | Déclencheur | Ce que fait le programme |
 | --- | --- | --- |
@@ -409,7 +412,7 @@ Avant chaque déploiement, la base est sauvegardée automatiquement : `vps-deplo
 
 **Nouvelle notation en cours.** Une nouvelle notation de tous les mails peut s'étaler sur plusieurs passages (plafonds de la v2.1). Pendant ce temps : les mails corrigés sont renotés en premier, pour que les seuils appris soient recalculés tout de suite sur des notes cohérentes ; un mail pas encore renoté garde ses labels actuels ; les distances entre profils ne sont calculées qu'entre profils de la même version. Une vérification de dossier Claude qui s'étale sur plusieurs passages n'est appliquée qu'une fois complète.
 
-Le journal liste au démarrage ce qui a été gardé, abandonné ou archivé.
+Le journal liste au démarrage ce qui a été gardé, abandonné ou archivé. (Mise en œuvre, plan J3 3.6.1 : la photo de `labels.yaml` du passage précédent est gardée en base ; une description abandonnée crée une version d'origine `labels_yaml` qui garde les notes ; la version du nettoyage du texte n'entre dans l'empreinte qu'à partir de la version 2, pour ne pas redemander tous les mails au déploiement.)
 
 **Ne pas perdre le travail de Claude par accident.** Le `CLAUDE.md` du dépôt contient cette consigne pour Claude Code :
 

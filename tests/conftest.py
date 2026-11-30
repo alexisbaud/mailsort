@@ -16,6 +16,10 @@ def _isolate_from_local_files(monkeypatch, tmp_path):
         "TYPESAFE_BASE_URL",
         "MAILSORT_USER_EMAILS",
         "MAILSORT_MONITOR_DIR",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_MODEL",
     ):
         monkeypatch.delenv(name, raising=False)
     secrets = tmp_path / "secrets"

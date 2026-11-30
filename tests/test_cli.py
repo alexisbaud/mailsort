@@ -335,7 +335,7 @@ def test_real_run_command(monkeypatch, tmp_path):
     assert result.exit_code == 0, result.output
     assert "Label créé : 01-Types/💳 Payments" in result.output
     assert "2 mails dans le périmètre, dont 2 à envoyer à Jev" in result.output
-    assert "2 mails triés · 2 nouveaux · 2 modifiés" in result.output
+    assert "2 mails vérifiés · 2 envoyés à Jev · 2 modifiés · 2 nouveaux" in result.output
     assert service.names_on("m1") == {"01-Types/💳 Payments", "03-Domains/🏦 Banking & Investments"}
     assert service.names_on("m2") == {"02-Actions/🤔 To Review"}
     (csv_file,) = tmp_path.glob("run-*.csv")
@@ -347,7 +347,7 @@ def test_real_run_command(monkeypatch, tmp_path):
 
     again = runner.invoke(app, ["run", *config])
     assert again.exit_code == 0, again.output
-    assert "0 nouveaux · 0 modifiés" in again.output
+    assert "2 mails vérifiés · 0 envoyé à Jev · 0 modifié" in again.output
     assert "dont 0 à envoyer à Jev" in again.output
 
 
@@ -485,7 +485,8 @@ def test_eval_command(monkeypatch, tmp_path):
     service, fake, config = _real_setup(monkeypatch, tmp_path, labels={"L_pay": "💳 Paiements"})
     for message_id in ("m1", "m2"):  # référence posée sur « Facture » et sur « Rien »
         service.messages_by_id[message_id]["labelIds"].append("L_pay")
-    result = runner.invoke(app, ["eval", *config])
+    pairs = ["--compare", "💳 Paiements=payments", "--compare", "📦 Réceptions=deliveries"]
+    result = runner.invoke(app, ["eval", *pairs, *config])
     assert result.exit_code == 0, result.output
     assert "« 💳 Paiements » face à 💳 Payments" in result.output
     assert "Label introuvable dans Gmail" in result.output  # 📦 Réceptions

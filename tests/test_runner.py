@@ -12,6 +12,7 @@ from mailsort.db import Database
 from mailsort.gmail import Gmail, GmailAuthError, GmailQuotaError, QuotaLimiter
 from mailsort.jev import NONE_CHOICE, JevClient
 from mailsort.labelsync import LabelSyncError
+from mailsort.senders import Sender
 from mailsort.sorter import MAX_CONSECUTIVE_ERRORS, Runner
 
 LABELS_YAML = Path(__file__).resolve().parent.parent / "labels.yaml"
@@ -269,6 +270,56 @@ def test_thread_is_read_only_when_to_reply_is_at_stake_and_user_wrote_in_it(db):
     service.calls.clear()
     sort(service, db)
     assert [k["id"] for n, k in service.calls if n == "threads.get"] == ["t3"]
+
+
+# ========================================================= expéditeurs (J3, 3.1.3)
+
+
+def test_sender_is_recorded_when_the_mail_is_read(db):
+    service = mailbox()
+    sort(service, db)
+    assert db.get_sender("m1") == Sender("shop@example.com", "boutique", "example.com")
+    assert db.messages_without_sender() == []
+
+
+def test_sender_catch_up_resumes_after_an_interruption(db):
+    """Base de J2 : aucun expéditeur connu. Le rattrapage relit l'en-tête From des mails déjà
+    traités, sans Jev ; interrompu, il reprend au passage suivant là où il s'est arrêté."""
+    service = mailbox()
+    sort(service, db)
+    with db.transaction():
+        db._conn.execute("DELETE FROM senders")
+    assert db.messages_without_sender() == ["m1", "m2", "m3", "m4"]
+
+    service.errors["m3"] = http_error(
+        403, "Quota exceeded: Queries per day", reason="dailyLimitExceeded"
+    )
+    with pytest.raises(GmailQuotaError):
+        sort(service, db)
+    assert db.messages_without_sender() == ["m3", "m4"]
+
+    del service.errors["m3"]
+    service.calls.clear()
+    _, report, fake = sort(service, db)
+    assert report.senders_caught_up == 2
+    assert db.messages_without_sender() == []
+    assert db.get_sender("m4") == Sender("shop@example.com", "boutique", "example.com")
+    reads = [k["id"] for n, k in service.calls if n == "messages.get"]
+    assert reads == ["m3", "m4"]  # en-têtes seulement, et seulement ceux qui manquaient
+    assert fake.requests == []
+
+
+def test_sender_catch_up_skips_a_deleted_mail(db):
+    service = mailbox()
+    sort(service, db)
+    with db.transaction():
+        db._conn.execute("DELETE FROM senders WHERE message_id = 'm2'")
+    del service.messages_by_id["m2"]
+    _, report, _ = sort(service, db)
+    assert report.senders_caught_up == 1
+    assert db.get_sender("m2") == Sender("", "", "")  # inconnu, jamais relu
+    _, report, _ = sort(service, db)
+    assert report.senders_caught_up == 0
 
 
 # ===================================================================== labels

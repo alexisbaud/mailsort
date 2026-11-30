@@ -143,6 +143,8 @@ class _Messages:
 
         if kwargs.get("q") == "in:trash":
             ids = [i for i in ids if "TRASH" in labels_of(i)]
+        elif kwargs.get("q") == "in:spam":
+            ids = [i for i in ids if "SPAM" in labels_of(i)]
         elif not kwargs.get("includeSpamTrash"):
             # Comme Gmail : spams et corbeille exclus des listes par défaut.
             ids = [i for i in ids if not labels_of(i) & {"TRASH", "SPAM"}]

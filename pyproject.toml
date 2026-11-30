@@ -5,6 +5,7 @@ description = "Tri automatique des e-mails Gmail par Jev"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "anthropic>=2.15.0",
     "beautifulsoup4>=4.15.0",
     "google-api-python-client>=2.202.0",
     "google-auth-oauthlib>=1.5.0",

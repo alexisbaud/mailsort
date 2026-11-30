@@ -477,3 +477,37 @@ def test_preview_counts_labels_to_recreate(db):
     assert service.count("labels.create") == 0
     assert service.count("messages.modify") == 0
     assert db.gmail_labels()["payments"].gmail_id  # la base n'a pas oublié le lien
+
+
+# ================================================= v2.1, correction 10 : quarantaine
+
+
+def test_quarantine_alert_then_release_resolves_it(monkeypatch, tmp_path, spool):  # noqa: F811
+    service, _, _ = _real_setup(monkeypatch, tmp_path)
+    service.messages_by_id["m3"] = gmail_message("m3", "t1", Subject="Facture")
+    config = config_with(
+        tmp_path,
+        lambda raw: raw.setdefault("learning", {}).update(mass_correction_threshold=1),
+    )
+    args = ["--config", str(tmp_path / "labels.yaml")]
+    del config
+    assert runner.invoke(app, ["run", *args]).exit_code == 0
+    service.set_labels("m1", PAY)
+    service.set_labels("m3", PAY)
+    result = runner.invoke(app, ["run", *args])
+    assert result.exit_code == 0, result.output
+    assert "2 corrections sur 🏦 Banking & Investments en quarantaine" in result.output
+    alerts = [e for e in _events(spool) if e["type"] == "alert"]
+    assert [(a["key"], a["level"]) for a in alerts] == [("quarantine:banking", "important")]
+    status = runner.invoke(app, ["status", *args])
+    assert "Quarantaine : banking 2" in status.output
+
+    result = runner.invoke(app, ["corrections", "release", *args])
+    assert result.exit_code == 0, result.output
+    assert "2 correction(s) libérée(s)" in result.output
+    assert ("resolve", "quarantine:banking") in [(e["type"], e.get("key")) for e in _events(spool)]
+    assert runner.invoke(app, ["run", *args]).exit_code == 0
+    status = runner.invoke(app, ["status", *args])
+    assert "Quarantaine" not in status.output
+    assert "Seuils appris : 1" in status.output
+    assert runner.invoke(app, ["corrections", "release", *args]).output.startswith("Aucune")
