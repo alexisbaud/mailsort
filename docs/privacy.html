@@ -44,7 +44,7 @@
 <body>
 <main>
   <h1>Privacy policy</h1>
-  <p class="muted">mailsort · Last updated November 24, 2026</p>
+  <p class="muted">mailsort · Last updated November 30, 2026</p>
 
   <h2>Who uses mailsort</h2>
   <p>mailsort is a personal tool written and operated by Alexis Baud. It is used only by its owner, on his own Gmail account. It is not offered to the public, has no other users and collects no data about anyone else's account.</p>
@@ -65,7 +65,9 @@
   <p>To decide which labels apply, mailsort sends a summary of each message to Jev, a classification model operated by TypeSafe, through its API. The summary contains: the sender's name and address, whether the owner is a direct recipient, in copy or reached through a list, the subject, the date, whether mailing-list or unsubscribe indicators are present, attachment file names, whether the owner already replied in the thread, and the message text after cleaning (links, invisible characters, quoted replies and signatures removed), limited to about 5,000 tokens. Jev returns probabilities, from which mailsort decides the labels. TypeSafe states that Jev is not trained on customer requests.</p>
 
   <h2>What is stored</h2>
-  <p>mailsort keeps a local database on the owner's own machines with Gmail message and thread identifiers, dates, the probabilities returned by Jev, the labels applied and the owner's manual corrections. It does not store the text, subject or sender of any message.</p>
+  <p>mailsort keeps a local database on the owner's own machines with Gmail message and thread identifiers, dates, the probabilities returned by Jev, the labels applied and the owner's manual corrections. For ordinary messages, it does not store their text, subject or sender.</p>
+  <p>There is one exception: messages the owner corrected by hand (a label added or removed, or the message moved to the trash). For those, mailsort keeps, compressed, the same summary that was sent to Jev (sender, subject, date, attachment file names and cleaned text). Gmail empties the trash after 30 days; keeping this summary lets mailsort re-evaluate a corrected message and keep learning from the correction once the message is gone. The summary is deleted when the correction is cancelled, and the space it takes is capped.</p>
+  <p>Backups of this database are kept on the same machines, readable only by the owner (permissions 600), and contain the same data.</p>
 
   <h2>Sharing</h2>
   <p>Gmail data is not sold, not shared with anyone other than the classification service described above, and not used for advertising, marketing or any purpose other than labeling the owner's own inbox. No human other than the owner reads it.</p>
@@ -84,11 +86,11 @@
 
   <section class="fr" lang="fr">
     <h2>Résumé en français</h2>
-    <p>mailsort est un outil personnel utilisé uniquement par Alexis Baud, sur sa propre boîte Gmail. Il demande le droit <code>gmail.modify</code> pour lire les messages (en-têtes, contenu, fils) et y poser ou retirer des labels ; il n'envoie et ne supprime jamais de mail. Les pièces jointes ne sont jamais téléchargées, seul leur nom est lu. Un résumé de chaque mail (expéditeur, objet, date, indices de liste de diffusion, noms des pièces jointes, texte nettoyé et tronqué) est envoyé à Jev, le modèle de classification de TypeSafe, pour décider des labels. La base locale ne garde que des identifiants, des probabilités et des labels, jamais le texte des mails. Rien n'est vendu, partagé ou utilisé pour de la publicité. Le jeton d'accès reste sur les machines du propriétaire (ordinateur personnel et VPS privé), avec des droits restreints. L'accès se révoque sur <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.</p>
+    <p>mailsort est un outil personnel utilisé uniquement par Alexis Baud, sur sa propre boîte Gmail. Il demande le droit <code>gmail.modify</code> pour lire les messages (en-têtes, contenu, fils) et y poser ou retirer des labels ; il n'envoie et ne supprime jamais de mail. Les pièces jointes ne sont jamais téléchargées, seul leur nom est lu. Un résumé de chaque mail (expéditeur, objet, date, indices de liste de diffusion, noms des pièces jointes, texte nettoyé et tronqué) est envoyé à Jev, le modèle de classification de TypeSafe, pour décider des labels. La base locale garde des identifiants, des probabilités et des labels, mais pas le texte des mails, sauf pour les mails qu'Alexis a corrigés à la main : pour ceux-là, elle garde, compressé, le même résumé que celui envoyé à Jev, pour continuer d'apprendre de la correction une fois le mail effacé de Gmail. Ce résumé est effacé si la correction est annulée. Les sauvegardes de la base restent sur les mêmes machines. Rien n'est vendu, partagé ou utilisé pour de la publicité. Le jeton d'accès reste sur les machines du propriétaire (ordinateur personnel et VPS privé), avec des droits restreints. L'accès se révoque sur <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.</p>
   </section>
 
   <footer>
-    <a href="./">Home</a> · Last updated November 24, 2026
+    <a href="./">Home</a> · Last updated November 30, 2026
   </footer>
 </main>
 </body>

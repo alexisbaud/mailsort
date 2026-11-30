@@ -179,7 +179,7 @@ docker run --rm mailsort labels check          # vérifie labels.yaml dans l'ima
 ```
 
 Sur le VPS, l'image est lancée par `deploy/compose.yml` (copié dans `/srv/mailsort/`), avec les
-secrets dans `/srv/mailsort/.env` (modèle `deploy/.env.example`) et les données dans
+secrets dans `/srv/mailsort/.env` (modèle `deploy/.env.example`, droits 640, groupe `docker`) et les données dans
 `/srv/mailsort/data/` (`token.json`, `mailsort.db`, `logs/`). Détail dans la spec v1 ([`documentation/`](documentation)),
 section « Déploiement sur le VPS ».
 
