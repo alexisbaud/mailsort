@@ -1,5 +1,8 @@
 import pytest
 
+FIXED_NOW = 1795512600 + 86_400
+"""Un jour après `internalDate` des mails de test (1795512600000 ms)."""
+
 
 @pytest.fixture(autouse=True)
 def _isolate_from_local_files(monkeypatch, tmp_path):
@@ -23,3 +26,6 @@ def _isolate_from_local_files(monkeypatch, tmp_path):
     monkeypatch.setenv("MAILSORT_LOG_DIR", str(tmp_path / "logs"))
     # Les nouvelles tentatives Gmail n'attendent pas pendant les tests.
     monkeypatch.setattr("mailsort.gmail._sleep", lambda seconds: None)
+    # Heure figée : un jour après la date Gmail des mails de test (`gmail_message`), pour que
+    # la règle des 14 jours de ✉️ To Reply ne dépende pas du jour où les tests tournent.
+    monkeypatch.setattr("mailsort.sorter._now", lambda: FIXED_NOW)

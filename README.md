@@ -88,11 +88,26 @@ uv run mailsort run --csv               # écrit aussi run-….csv : mails modif
 Le premier passage crée les labels Gmail (`Types/…`, `Domains/…`, `Actions/…`) avec leur couleur
 et leur visibilité. Ensuite, chaque passage :
 
-- renomme dans Gmail un label renommé dans `labels.yaml` (les mails le gardent) ;
+- renomme dans Gmail un label renommé dans `labels.yaml` (les mails le gardent) ; un label
+  renommé à la main dans Gmail reprend le nom du fichier, un label supprimé à la main est recréé
+  et reposé sur ses mails, sans que ce soit compté comme des corrections ;
+- compare deux photos : celle de Gmail (des listes d'identifiants) et celle que la base a gardée
+  au passage précédent. Seul l'état final compte : un geste fait puis défait entre deux
+  passages n'est jamais vu. Si une liste échoue, le passage s'arrête sans rien conclure ;
 - repère tes corrections : un label que tu retires d'un mail n'y est plus jamais reposé, un label
-  que tu ajoutes y reste (`uv run mailsort corrections` les liste) ;
-- retire ✉️ To Reply quand le dernier message du fil vient de toi ;
+  que tu ajoutes y reste (`uv run mailsort corrections` les liste). Un geste défait à un passage
+  suivant (retiré puis remis, ou l'inverse) efface la correction. Le texte nettoyé du mail
+  corrigé (celui envoyé à Jev) est gardé en base, compressé ;
+- retire ✉️ To Reply dès que tu as écrit dans le fil après ce mail (le retirer toi-même après
+  avoir répondu n'est pas une correction). To Reply n'est jamais posé sur un mail de plus de
+  14 jours, et un mail qui l'a le garde tant que tu n'as pas répondu ;
+- ne trie jamais un mail envoyé depuis une de tes adresses (`MAILSORT_USER_EMAILS`, plus
+  l'adresse du compte Gmail) et ne touche plus aux labels déjà posés dessus ;
 - ne touche jamais à tes propres labels ni à un label qu'il n'a pas posé.
+
+Avant chaque écriture dans Gmail, le programme enregistre son intention en base : si un passage
+s'arrête entre les deux, le suivant vérifie ce que Gmail porte vraiment et ne prend jamais son
+propre geste pour une correction.
 
 Un seul passage tourne à la fois (verrou `mailsort.db.lock`). Le bilan et les erreurs vont dans
 `logs/mailsort.log` (identifiants de mails seulement, jamais leur contenu).

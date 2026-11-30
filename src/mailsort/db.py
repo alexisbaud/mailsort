@@ -156,6 +156,31 @@ _MIGRATIONS: dict[int, str] = {
     -- Règle qui a posé chaque label (direct, pair, secondary) : un retrait par Alexis devient
     -- un refus de cette règle. NULL pour les labels posés avant la version 3.
     ALTER TABLE applied_labels ADD COLUMN rule TEXT;
+
+    -- Intentions (v2.1, correction 1) : écrites avant chaque écriture dans Gmail, effacées une
+    -- fois Gmail mis à jour. Au passage suivant, une intention restante est vérifiée dans
+    -- Gmail et la base remise d'accord : jamais prise pour une correction.
+    -- label_id '*' et action 'resync' : tout le mail à remettre d'accord (ancien sync_pending).
+    CREATE TABLE intents (
+        message_id TEXT NOT NULL REFERENCES messages (id) ON DELETE CASCADE,
+        label_id   TEXT NOT NULL,
+        action     TEXT NOT NULL CHECK (action IN ('add', 'remove', 'resync')),
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (message_id, label_id)
+    );
+    INSERT INTO intents (message_id, label_id, action, created_at)
+        SELECT id, '*', 'resync', strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')
+        FROM messages WHERE sync_pending = 1;
+    ALTER TABLE messages DROP COLUMN sync_pending;
+
+    -- Mail envoyé depuis une des adresses d'Alexis (v2.1, correction 4) : jamais trié ni
+    -- appris. NULL : pas encore vérifié.
+    ALTER TABLE messages ADD COLUMN from_user INTEGER;
+
+    -- Photo de la corbeille à la fin du dernier passage réussi (v2.1, correction 9).
+    CREATE TABLE trash_photo (
+        message_id TEXT PRIMARY KEY
+    );
     """,
 }
 
@@ -180,7 +205,8 @@ class MessageRecord:
     rules_fingerprint: str | None
     review_reasons: tuple[str, ...]
     last_error: str | None
-    sync_pending: bool = False
+    from_user: bool | None = None
+    """Mail envoyé depuis une des adresses d'Alexis ; None : pas encore vérifié."""
 
 
 @dataclass(frozen=True)
@@ -320,10 +346,71 @@ class Database:
         """Tous les messages connus, par identifiant."""
         return {row["id"]: _message(row) for row in self._conn.execute("SELECT * FROM messages")}
 
-    def set_sync_pending(self, message_id: str, pending: bool) -> None:
+    def set_from_user(self, message_id: str, value: bool) -> None:
         self._conn.execute(
-            "UPDATE messages SET sync_pending = ? WHERE id = ?", (int(pending), message_id)
+            "UPDATE messages SET from_user = ? WHERE id = ?", (int(value), message_id)
         )
+
+    def reset_from_user(self) -> None:
+        """Les adresses d'Alexis ont changé : chaque mail sera vérifié de nouveau."""
+        self._conn.execute("UPDATE messages SET from_user = NULL")
+
+    def user_threads(self) -> set[str]:
+        """Fils qui contiennent un mail envoyé depuis une des adresses d'Alexis."""
+        rows = self._conn.execute("SELECT DISTINCT thread_id FROM messages WHERE from_user = 1")
+        return {row[0] for row in rows}
+
+    # ------------------------------------------------------------ intentions
+
+    def add_intents(
+        self,
+        message_id: str,
+        add: Iterable[str] = (),
+        remove: Iterable[str] = (),
+        *,
+        resync: bool = False,
+    ) -> None:
+        """Enregistre ce que le programme s'apprête à écrire dans Gmail pour ce mail."""
+        now = _now()
+        rows = [(message_id, label_id, "add", now) for label_id in sorted(add)]
+        rows += [(message_id, label_id, "remove", now) for label_id in sorted(remove)]
+        if resync:
+            rows.append((message_id, "*", "resync", now))
+        self._conn.executemany(
+            "INSERT INTO intents (message_id, label_id, action, created_at) VALUES (?, ?, ?, ?)"
+            " ON CONFLICT (message_id, label_id) DO UPDATE SET"
+            " action = excluded.action, created_at = excluded.created_at",
+            rows,
+        )
+
+    def confirm_intents(self, message_id: str) -> None:
+        """Gmail est à jour pour ce mail : ses intentions sont effacées."""
+        self._conn.execute("DELETE FROM intents WHERE message_id = ?", (message_id,))
+
+    def pending_intents(self) -> dict[str, list[tuple[str, str]]]:
+        """Intentions non confirmées, par mail : [(label, action)]."""
+        result: dict[str, list[tuple[str, str]]] = {}
+        rows = self._conn.execute(
+            "SELECT message_id, label_id, action FROM intents ORDER BY message_id, label_id"
+        )
+        for row in rows:
+            result.setdefault(row[0], []).append((row[1], row[2]))
+        return result
+
+    # ------------------------------------------------------------ photo de la corbeille
+
+    def trash_photo(self) -> set[str] | None:
+        """Mails à la corbeille à la fin du dernier passage réussi ; None : aucune photo."""
+        if self.get_state("trash_photo_at") is None:
+            return None
+        return {row[0] for row in self._conn.execute("SELECT message_id FROM trash_photo")}
+
+    def save_trash_photo(self, message_ids: Iterable[str]) -> None:
+        self._conn.execute("DELETE FROM trash_photo")
+        self._conn.executemany(
+            "INSERT INTO trash_photo (message_id) VALUES (?)", [(i,) for i in set(message_ids)]
+        )
+        self.set_state("trash_photo_at", _now())
 
     # ------------------------------------------------------------ réponses de Jev
 
@@ -386,20 +473,12 @@ class Database:
         *,
         rules_fingerprint: str,
         review_reasons: Iterable[str] = (),
+        rules: Mapping[str, str] | None = None,
     ) -> None:
-        """Enregistre les labels posés par le programme (remplace les précédents)."""
+        """Enregistre les labels posés par le programme (remplace les précédents), avec la
+        règle qui a posé chacun (`rules`, facultatif)."""
+        self.save_applied(message_id, labels, rules=rules)
         now = _now()
-        labels = set(labels)
-        current = self.applied_labels(message_id)
-        for label_id in current - labels:
-            self._conn.execute(
-                "DELETE FROM applied_labels WHERE message_id = ? AND label_id = ?",
-                (message_id, label_id),
-            )
-        self._conn.executemany(
-            "INSERT INTO applied_labels (message_id, label_id, applied_at) VALUES (?, ?, ?)",
-            [(message_id, label_id, now) for label_id in sorted(labels - current)],
-        )
         cursor = self._conn.execute(
             "UPDATE messages SET status = 'done', processed_at = ?, rules_fingerprint = ?,"
             " review_reasons = ?, last_error = NULL WHERE id = ?",
@@ -408,10 +487,18 @@ class Database:
         if cursor.rowcount != 1:
             raise KeyError(f"message inconnu : {message_id}")
 
-    def save_applied(self, message_id: str, labels: Iterable[str]) -> None:
-        """Remplace les labels posés par le programme, sans toucher au reste du message."""
+    def save_applied(
+        self,
+        message_id: str,
+        labels: Iterable[str],
+        *,
+        rules: Mapping[str, str] | None = None,
+    ) -> None:
+        """Remplace les labels posés par le programme, sans toucher au reste du message. Une
+        règle donnée dans `rules` remplace celle qui était enregistrée."""
         now = _now()
         labels = set(labels)
+        rules = rules or {}
         current = self.applied_labels(message_id)
         for label_id in current - labels:
             self._conn.execute(
@@ -419,9 +506,21 @@ class Database:
                 (message_id, label_id),
             )
         self._conn.executemany(
-            "INSERT INTO applied_labels (message_id, label_id, applied_at) VALUES (?, ?, ?)",
-            [(message_id, label_id, now) for label_id in sorted(labels - current)],
+            "INSERT INTO applied_labels (message_id, label_id, applied_at, rule)"
+            " VALUES (?, ?, ?, ?)",
+            [(message_id, i, now, rules.get(i)) for i in sorted(labels - current)],
         )
+        self._conn.executemany(
+            "UPDATE applied_labels SET rule = ? WHERE message_id = ? AND label_id = ?",
+            [(rules[i], message_id, i) for i in sorted(labels & current) if i in rules],
+        )
+
+    def applied_rules(self, message_id: str) -> dict[str, str | None]:
+        """Règle qui a posé chaque label du programme sur ce mail (None : inconnue)."""
+        rows = self._conn.execute(
+            "SELECT label_id, rule FROM applied_labels WHERE message_id = ?", (message_id,)
+        )
+        return {row[0]: row[1] for row in rows}
 
     def all_applied_labels(self) -> dict[str, set[str]]:
         """Labels posés par le programme, pour chaque message qui en a."""
@@ -470,6 +569,11 @@ class Database:
             (message_id, label_id, int(present), _now()),
         )
 
+    def delete_lock(self, message_id: str, label_id: str) -> None:
+        self._conn.execute(
+            "DELETE FROM locks WHERE message_id = ? AND label_id = ?", (message_id, label_id)
+        )
+
     def all_locks(self) -> dict[str, dict[str, bool]]:
         result: dict[str, dict[str, bool]] = {}
         for row in self._conn.execute("SELECT message_id, label_id, present FROM locks"):
@@ -514,6 +618,31 @@ class Database:
             ),
         )
         return int(cursor.lastrowid or 0)
+
+    def active_correction(self, message_id: str, label_id: str) -> tuple[int, str] | None:
+        """Dernière correction en vigueur (non annulée) d'Alexis dans Gmail sur ce mail et ce
+        label : (identifiant, action)."""
+        row = self._conn.execute(
+            "SELECT id, action FROM corrections WHERE message_id = ? AND label_id = ?"
+            " AND source = 'gmail' AND cancelled_at IS NULL ORDER BY id DESC LIMIT 1",
+            (message_id, label_id),
+        ).fetchone()
+        return (int(row[0]), str(row[1])) if row else None
+
+    def cancel_correction(self, correction_id: int) -> None:
+        """Geste annulé (v2.1, correction 5) : la correction ne compte plus et son texte est
+        effacé. La ligne reste, pour l'historique."""
+        self._conn.execute(
+            "UPDATE corrections SET cancelled_at = ?, clean_text = NULL WHERE id = ?",
+            (_now(), correction_id),
+        )
+
+    def corrections_size(self) -> int:
+        """Place prise par les textes gardés avec les corrections, en octets."""
+        row = self._conn.execute(
+            "SELECT COALESCE(SUM(length(clean_text)), 0) FROM corrections"
+        ).fetchone()
+        return int(row[0])
 
     def correction_text(self, correction_id: int) -> str | None:
         """Texte nettoyé gardé avec une correction, décompressé."""
@@ -600,6 +729,8 @@ class Database:
 def _message(row: sqlite3.Row) -> MessageRecord:
     data = dict(row)
     data["review_reasons"] = tuple(json.loads(data["review_reasons"]))
+    if data.get("from_user") is not None:
+        data["from_user"] = bool(data["from_user"])
     return MessageRecord(**data)
 
 

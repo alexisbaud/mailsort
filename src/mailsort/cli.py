@@ -457,7 +457,14 @@ def _print_sync(report: RunReport) -> None:
     for old, new in sync.renamed:
         typer.echo(f"  Label renommé : {old} → {new}")
     for label_id in sync.recreated:
-        typer.echo(f"  Label supprimé dans Gmail, recréé : {label_id}")
+        count = report.reposted.get(label_id, 0)
+        typer.echo(
+            f"  Label supprimé dans Gmail, recréé et reposé sur {count} mail(s) : {label_id}"
+        )
+    if report.reconciled:
+        typer.echo(
+            f"  {report.reconciled} mail(s) d'un passage interrompu remis d'accord avec Gmail."
+        )
     for note in sync.color_notes:
         typer.echo(f"  {note}")
     for label_id in sync.orphans:
@@ -484,6 +491,15 @@ def _log_report(cfg: Config, report: RunReport, box: gmail.Gmail) -> None:
         len(report.corrections),
         len(report.errors),
         report.label_counts.get("to_review", 0),
+    )
+    log.info(
+        "Gestes : %d geste(s) annulé(s), %d ✉️ To Reply retiré(s) après réponse ; "
+        "%d mail(s) de tes adresses non triés ; %s mail(s) mis à la corbeille depuis le "
+        "passage précédent",
+        len(report.cancelled),
+        report.answered,
+        report.own,
+        "?" if report.trashed is None else report.trashed,
     )
     log.info("Labels ajoutés : %s", fmt(report.added))
     log.info("Labels retirés : %s", fmt(report.removed))
@@ -514,6 +530,12 @@ def _print_run(cfg: Config, report: RunReport) -> None:
         details.append(f"{report.skipped} ignorés")
     if report.corrections:
         details.append(f"{len(report.corrections)} corrections manuelles")
+    if report.cancelled:
+        details.append(f"{len(report.cancelled)} gestes annulés")
+    if report.answered:
+        details.append(f"{report.answered} ✉️ To Reply répondus")
+    if report.own:
+        details.append(f"{report.own} de tes adresses, non triés")
     if report.errors:
         details.append(f"{len(report.errors)} en erreur")
     typer.echo(" · ".join(details))
@@ -584,6 +606,8 @@ def _print_dry_run(cfg: Config, report: DryRunReport) -> None:
     details = [f"{total} mails classés"]
     if report.skipped:
         details.append(f"{report.skipped} ignorés (envoyés, brouillons)")
+    if report.own:
+        details.append(f"{report.own} de tes adresses, non triés")
     if report.errors:
         details.append(f"{len(report.errors)} en erreur")
     typer.echo(" · ".join(details))

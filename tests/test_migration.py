@@ -193,3 +193,20 @@ def test_applied_labels_have_a_rule_column(tmp_path):
     with Database.open(tmp_path / "mailsort.db") as db:
         columns = {row[1] for row in db._conn.execute("PRAGMA table_info(applied_labels)")}
     assert "rule" in columns
+
+
+def test_sync_pending_becomes_a_resync_intent(tmp_path):
+    """Un mail resté « sync_pending » (écriture interrompue avant la v2.1) est repris une fois,
+    comme une intention non confirmée."""
+    path = tmp_path / "mailsort.db"
+    make_v2_base(path)
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE messages SET sync_pending = 1 WHERE id = 'm1'")
+    conn.commit()
+    conn.close()
+    with Database.open(path) as db:
+        assert db.pending_intents() == {"m1": [("*", "resync")]}
+        columns = {row[1] for row in db._conn.execute("PRAGMA table_info(messages)")}
+        assert "sync_pending" not in columns
+        assert db.get_message("m1").from_user is None  # vérifié au prochain passage
+        assert db.trash_photo() is None  # pas encore de photo de la corbeille

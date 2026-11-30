@@ -147,11 +147,12 @@ def test_excluded_messages_are_skipped(db):
 
 
 def test_rule_6_uses_thread(db):
+    """Alexis a répondu après le mail (date de réception Gmail) : pas de ✉️ To Reply."""
     threads = {
         "t3": {
             "messages": [
-                {"labelIds": ["INBOX"], "internalDate": "1"},
-                {"labelIds": ["SENT"], "internalDate": "2"},
+                {"labelIds": ["INBOX"], "internalDate": "1795512600000"},
+                {"labelIds": ["SENT"], "internalDate": "1795512700000"},
             ]
         }
     }
