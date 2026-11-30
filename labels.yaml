@@ -157,15 +157,17 @@ labels:
     name: "🔁 Subscriptions & Services"
     family: type
     color: "#a46a21"   # provisoire : à choisir par Alexis
-    never_with: [payments]   # un rappel n'est pas une preuve de paiement
+    # Pas de never_with avec payments : la facture d'un abonnement prélevé porte les deux types.
     description: >
-      The life of a subscription or service the user uses, when no money has
-      moved yet: upcoming renewals and expiry reminders, plan, price, fee or
-      terms changes, failed payments or missing payment methods, activation,
-      configuration or cancellation of a service or option, invitations to
-      join a team workspace. Not: receipts for charges already made, sign-in
-      or security alerts, promotional offers to subscribe to something new,
-      customer service exchanges.
+      The life of a subscription or recurring service the user pays for or
+      uses: invoices and receipts for a subscription charge or renewal (these
+      are also payments), upcoming renewals and expiry reminders, plan,
+      price, fee or terms changes, failed payments or missing payment
+      methods, activation, configuration or cancellation of a service or
+      option, invitations to join a team workspace. Not: receipts for one-off
+      purchases with no subscription, sign-in or security alerts,
+      promotional offers to subscribe to something new, customer service
+      exchanges.
 
   # -------------------------------------------------------------- Domains
   - id: housing

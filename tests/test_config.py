@@ -109,7 +109,7 @@ def test_repo_labels_file_is_valid():
     assert len(cfg.yes_no_labels) == 10
     assert cfg.settings.user is not None
     assert cfg.settings.user.full_name == "Alexis Baud"
-    assert cfg.by_id["subscriptions_services"].never_with == ("payments",)
+    assert cfg.by_id["subscriptions_services"].never_with == ()
     assert cfg.full_name(cfg.by_id["payments"]) == "Types/💳 Payments"
     assert cfg.full_name(cfg.by_id["to_review"]) == "Actions/🤔 To Review"
     assert cfg.by_id["payments"].never_with == ("deliveries",)

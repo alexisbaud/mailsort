@@ -2,7 +2,7 @@
 
 Types : payments, deliveries, tickets_bookings, official_documents, accounts_security,
 newsletters, marketing, support, subscriptions_services. Paires interdites : payments/deliveries,
-newsletters/marketing, subscriptions_services/payments.
+newsletters/marketing (subscriptions_services et payments peuvent aller ensemble).
 Seuils oui/non : domaines 0.70, deletable 0.55, to_reply 0.80 ; zone de doute à partir de 0.50.
 Protègent de deletable : payments, tickets_bookings, official_documents, family_friends, to_reply.
 """
@@ -368,8 +368,23 @@ def test_family_and_label_thresholds(label_id, below, at):
     assert label_id in run(primary(marketing=0.9), yes_no(**{label_id: at})).labels
 
 
-def test_subscriptions_never_with_payments():
-    assert secondary_request(CONFIG, primary(subscriptions_services=0.62, payments=0.33)) is None
+def test_subscription_invoice_gets_payments_and_subscriptions():
+    """La facture d'un abonnement prélevé : 💳 Payments et 🔁 Subscriptions & Services."""
+    prim = primary(payments=0.62, subscriptions_services=0.33)
+    request = secondary_request(CONFIG, prim)
+    assert request is not None
+    assert request.winner == "payments"
+    assert request.candidate == "subscriptions_services"
+    d = run(prim, sec=secondary("payments", subscriptions_services=0.8))
+    assert d.primary_type == "payments"
+    assert d.secondary_type == "subscriptions_services"
+    assert d.labels == {"payments", "subscriptions_services"}
+
+
+def test_subscription_notice_can_get_payments_as_secondary():
+    prim = primary(subscriptions_services=0.62, payments=0.33)
+    request = secondary_request(CONFIG, prim)
+    assert request is not None and request.candidate == "payments"
 
 
 # ---------------------------------------------------- 8. mail sans repère
