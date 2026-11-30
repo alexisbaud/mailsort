@@ -28,8 +28,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
+from urllib.parse import quote
 
 from mailsort.backup import backup_database
+from mailsort.budget import MonthSpend
 from mailsort.config import SECONDARY_TYPE_QUESTION, TYPE_QUESTION
 
 SCHEMA_VERSION = 3
@@ -181,6 +183,17 @@ _MIGRATIONS: dict[int, str] = {
     CREATE TABLE trash_photo (
         message_id TEXT PRIMARY KEY
     );
+
+    -- Dépense par mois calendaire (heure de Paris), par service et par sorte de travail
+    -- (v2.1, correction 7) : nouveaux mails, ou travail de fond.
+    CREATE TABLE spend (
+        month   TEXT NOT NULL,
+        service TEXT NOT NULL CHECK (service IN ('jev', 'claude')),
+        kind    TEXT NOT NULL CHECK (kind IN ('new', 'background')),
+        usd     REAL NOT NULL DEFAULT 0,
+        calls   INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (month, service, kind)
+    );
     """,
 }
 
@@ -266,6 +279,30 @@ class Database:
         db._migrate()
         return db
 
+    @classmethod
+    def open_readonly(cls, path: str | Path) -> Database:
+        """Ouvre la base en lecture seule, sans migration (`mailsort status`). Refuse une base
+        dont la structure n'est pas celle de ce programme."""
+        uri = f"file:{quote(str(Path(path).resolve()))}?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, autocommit=True, timeout=30)
+        connection.row_factory = sqlite3.Row
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version != SCHEMA_VERSION:
+            connection.close()
+            raise RuntimeError(
+                f"base en version {version}, le programme attend la version {SCHEMA_VERSION} "
+                "(elle est mise à jour au prochain passage)"
+            )
+        return cls(connection)
+
+    def copy_to(self, path: str | Path) -> None:
+        """Copie cohérente de la base (passage à blanc de la synchronisation)."""
+        target = sqlite3.connect(str(path))
+        try:
+            self._conn.backup(target)
+        finally:
+            target.close()
+
     def _migrate(self) -> None:
         version = self._conn.execute("PRAGMA user_version").fetchone()[0]
         if version > SCHEMA_VERSION:
@@ -333,9 +370,15 @@ class Database:
         """Oublie un message (supprimé de Gmail) et tout ce qui s'y rattache."""
         self._conn.execute("DELETE FROM messages WHERE id = ?", (message_id,))
 
-    def mark_error(self, message_id: str, error: str) -> None:
+    def mark_error(self, message_id: str, error: str, *, keep_pending: bool = False) -> None:
         """Note une erreur. Un mail déjà classé le reste (ses labels sont toujours valables) :
-        seul un mail jamais classé passe en statut « error »."""
+        seul un mail jamais classé passe en statut « error », sauf avec `keep_pending` (Jev
+        n'a pas pu le noter : il reste « en attente », v2.1)."""
+        if keep_pending:
+            self._conn.execute(
+                "UPDATE messages SET last_error = ? WHERE id = ?", (error, message_id)
+            )
+            return
         self._conn.execute(
             "UPDATE messages SET status = CASE WHEN status = 'done' THEN 'done' ELSE 'error' END,"
             " last_error = ? WHERE id = ?",
@@ -396,6 +439,28 @@ class Database:
         for row in rows:
             result.setdefault(row[0], []).append((row[1], row[2]))
         return result
+
+    # ------------------------------------------------------------ dépenses
+
+    def add_spend(self, month: str, service: str, kind: str, usd: float, calls: int = 1) -> None:
+        self._conn.execute(
+            "INSERT INTO spend (month, service, kind, usd, calls) VALUES (?, ?, ?, ?, ?)"
+            " ON CONFLICT (month, service, kind) DO UPDATE SET"
+            " usd = usd + excluded.usd, calls = calls + excluded.calls",
+            (month, service, kind, usd, calls),
+        )
+
+    def month_spend(self, month: str) -> MonthSpend:
+        rows = self._conn.execute(
+            "SELECT service, kind, usd FROM spend WHERE month = ?", (month,)
+        ).fetchall()
+        values = {(row[0], row[1]): float(row[2]) for row in rows}
+        return MonthSpend(
+            month=month,
+            jev_new=values.get(("jev", "new"), 0.0),
+            jev_background=values.get(("jev", "background"), 0.0),
+            claude=sum(v for (service, _), v in values.items() if service == "claude"),
+        )
 
     # ------------------------------------------------------------ photo de la corbeille
 
@@ -713,6 +778,45 @@ class Database:
         run = dict(row)
         run["stats"] = json.loads(run["stats"]) if run["stats"] else None
         return run
+
+    def last_runs(self) -> tuple[dict[str, object] | None, dict[str, object] | None]:
+        """Dernier vrai passage réussi (fini sans erreur ni arrêt) et dernier passage en
+        erreur, s'il est plus récent."""
+
+        def load(row: sqlite3.Row | None) -> dict[str, object] | None:
+            if row is None:
+                return None
+            run = dict(row)
+            run["stats"] = json.loads(run["stats"]) if run["stats"] else None
+            return run
+
+        ok = self._conn.execute(
+            "SELECT * FROM runs WHERE mode = 'run' AND finished_at IS NOT NULL"
+            " AND error IS NULL ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        failed = self._conn.execute(
+            "SELECT * FROM runs WHERE error IS NOT NULL AND id > ? ORDER BY id DESC LIMIT 1",
+            (ok["id"] if ok else 0,),
+        ).fetchone()
+        return load(ok), load(failed)
+
+    def message_counts(self) -> dict[str, int]:
+        """Mails triés, en attente (jamais triés), et venant des adresses d'Alexis."""
+        row = self._conn.execute(
+            "SELECT"
+            " SUM(CASE WHEN from_user = 1 THEN 1 ELSE 0 END),"
+            " SUM(CASE WHEN COALESCE(from_user, 0) = 0 AND status = 'done' THEN 1 ELSE 0 END),"
+            " SUM(CASE WHEN COALESCE(from_user, 0) = 0 AND status != 'done' THEN 1 ELSE 0 END)"
+            " FROM messages"
+        ).fetchone()
+        return {"own": row[0] or 0, "done": row[1] or 0, "pending": row[2] or 0}
+
+    def corrections_count(self) -> int:
+        return int(
+            self._conn.execute(
+                "SELECT COUNT(*) FROM corrections WHERE cancelled_at IS NULL"
+            ).fetchone()[0]
+        )
 
     def get_state(self, key: str, default: str | None = None) -> str | None:
         row = self._conn.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()

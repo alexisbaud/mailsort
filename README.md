@@ -57,7 +57,11 @@ combien de mails iraient dans chaque label, combien n'en auraient aucun, et le t
 boîte, `--limit N` ou `--query "…"` pour un autre périmètre.
 
 Il liste aussi chaque mail qui irait dans 🤔 To Review, avec ses scores et la raison, puis compte
-les mails par raison (`--no-review` masque la liste). Les réponses de Jev sont gardées dans
+les mails par raison (`--no-review` masque la liste). Il montre enfin ce que la synchronisation
+ferait, sans rien écrire (ni dans Gmail, ni dans la base : elle tourne sur une copie jetée
+ensuite) : labels à créer, renommer ou recréer, écritures interrompues à remettre d'accord,
+corrections repérées (détail dans `sync-dry-run-….csv`), gestes annulés, ✉️ To Reply à retirer,
+mails de tes adresses. Les réponses de Jev sont gardées dans
 `mailsort.db` : après un changement de seuil dans `labels.yaml`, relancer la commande ne rappelle
 pas Jev et ne coûte rien.
 
@@ -109,23 +113,48 @@ Avant chaque écriture dans Gmail, le programme enregistre son intention en base
 s'arrête entre les deux, le suivant vérifie ce que Gmail porte vraiment et ne prend jamais son
 propre geste pour une correction.
 
-Un seul passage tourne à la fois (verrou `mailsort.db.lock`). Le bilan et les erreurs vont dans
-`logs/mailsort.log` (identifiants de mails seulement, jamais leur contenu).
+Le bilan et les erreurs vont dans `logs/mailsort.log` (identifiants de mails seulement, jamais
+leur contenu). Le journal tourne chaque semaine : au premier lancement d'une nouvelle semaine,
+celui de la semaine précédente est compressé (`mailsort-2026-W48.log.gz`), et les 26 derniers
+sont gardés (6 mois).
+
+**Plafonds de coût** (section `limits` de `labels.yaml`). Chaque appel à Jev est compté en
+dollars, par mois calendaire à l'heure de Paris. Au plus 2 000 mails sont envoyés à Jev par
+passage, le reste attend le suivant. Les nouveaux mails passent toujours en premier, jusqu'à
+3 fois le budget Jev du mois (5 $, soit 15 $) ; le travail de fond (nouvelle notation après un
+changement de description, retri complet) s'arrête au budget et reprend le mois suivant. La
+dépense du mois est écrite dans le journal à chaque passage.
 
 **Limites de Gmail et pannes.** Le programme étale ses appels sous un budget d'unités de quota
 par minute (`GMAIL_QUOTA_UNITS_PER_MINUTE`, 6 000 par défaut). Si Gmail demande quand même de
 ralentir, renvoie une erreur serveur ou si le réseau coupe, l'appel est réessayé avec un délai
 croissant (jusqu'à environ 2 minutes). Un mail qui échoue quand même est repris au passage
-suivant. Le passage s'arrête (code de sortie 2) si le quota du jour est épuisé ou après 5 erreurs
-d'affilée, et immédiatement (code 1) si l'accès Gmail ou Jev est refusé.
+suivant. Si Jev ne répond pas (ou répond mal), le mail reste en attente, jamais en 🤔 To Review,
+et le passage continue sans Jev après 5 échecs d'affilée : il reste réussi.
 
-| Commande | Effet |
-| --- | --- |
-| `mailsort resort --all` | Repose toutes les questions à Jev, en gardant tes corrections |
-| `mailsort eval [--compare "Label Gmail=id"]` | Compare le classement à un label Gmail existant, sans rien modifier |
-| `mailsort corrections` | Liste tes corrections par label, avec la probabilité donnée par Jev |
-| `mailsort labels delete <id> --confirm` | Supprime de Gmail un label retiré de `labels.yaml` |
-| `mailsort db backup [--keep N]` | Sauvegarde la base à chaud dans `backups/`, à côté d'elle (10 gardées) |
+**Codes de sortie** d'un passage : 0 réussi ; 1 accès refusé (Gmail ou Jev) ; 2 interrompu
+(arrêt demandé, Gmail indisponible, quota du jour épuisé, autre passage en cours) ; 3 base
+illisible ou disque plein ; 4 configuration inutilisable. Si `labels.yaml` ne se charge plus, le
+passage repart de la dernière configuration valide, gardée à côté de la base
+(`labels.last-good.yaml`) ; sans elle, il s'arrête avec le code 4.
+
+**Un seul passage à la fois.** Les commandes qui écrivent prennent le verrou `mailsort.db.lock`
+et s'arrêtent si un passage tourne ; les commandes qui lisent ne le prennent pas et marchent
+pendant un passage.
+
+| Commande | Effet | Verrou |
+| --- | --- | --- |
+| `mailsort run` | Passage de tri (le timer du VPS le lance 3 fois par jour) | oui |
+| `mailsort run --dry-run` | Passage à blanc : rien n'est écrit dans Gmail ni dans les décisions | oui (garde les réponses de Jev) |
+| `mailsort resort --all` | Repose toutes les questions à Jev, en gardant tes corrections | oui |
+| `mailsort eval [--compare "Label Gmail=id"]` | Compare le classement à un label Gmail existant, sans rien modifier | oui (garde les réponses de Jev) |
+| `mailsort labels delete <id> --confirm` | Supprime de Gmail un label retiré de `labels.yaml` | oui |
+| `mailsort status` | Dernier passage, dernière erreur, accès Gmail, dépense du mois, mails en attente, place prise, sauvegardes, alertes ouvertes (sans se connecter à Gmail) | non |
+| `mailsort corrections` | Liste tes corrections par label, avec la probabilité donnée par Jev | non |
+| `mailsort db backup [--keep N]` | Sauvegarde la base à chaud dans `backups/`, à côté d'elle (10 gardées) | non (voir « Sauvegardes ») |
+| `mailsort labels check`, `messages`, `explain`, `classify`, `clean` | Lecture seule | non |
+
+Sur le VPS : `site mailsort run --rm mailsort status`.
 
 ## Sauvegardes de la base
 
@@ -167,7 +196,12 @@ mailsort n'envoie ni résumé ni information.
 | --- | --- |
 | Battement | À la fin de chaque vrai passage réussi, et seulement là (jamais pour un passage à blanc, `resort` ou une autre commande) |
 | Alerte `gmail-auth` (urgente) | Gmail refuse l'accès ; résolue au prochain passage réussi |
+| Alerte `jev-auth` (urgente) | Jev refuse la clé, ou crédit TypeSafe épuisé ; résolue au prochain passage réussi |
 | Alerte `storage` (urgente) | Base illisible ou disque plein ; résolue au prochain passage réussi |
+| Alerte `jev-hard-cap` (urgente) | Plafond de sécurité Jev du mois atteint (3 × le budget) ; résolue le mois suivant |
+| Alerte `jev-down` (importante) | Aucun appel à Jev réussi pendant 3 passages d'affilée ; résolue dès que Jev répond |
+| Alerte `config` (importante) | `labels.yaml` invalide (fichier et ligne) ; résolue dès qu'il se charge de nouveau |
+| Alerte `jev-budget` (importante) | Budget Jev du mois atteint, travail de fond arrêté ; résolue le mois suivant |
 
 Sans `MAILSORT_MONITOR_DIR`, ou si le dossier n'existe pas (sur le Mac), rien n'est écrit. Une
 erreur d'écriture ne fait jamais échouer un passage : un passage raté se termine de toute façon

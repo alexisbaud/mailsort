@@ -360,7 +360,7 @@ def test_real_run_refused_while_another_is_running(monkeypatch, tmp_path):
     _, _, config = _real_setup(monkeypatch, tmp_path)
     with run_lock(Path(os.environ["MAILSORT_DB"])):
         result = runner.invoke(app, ["run", *config])
-    assert result.exit_code == 1
+    assert result.exit_code == 2  # passage interrompu (v2.1)
     assert "déjà en cours" in result.output
 
 

@@ -52,6 +52,10 @@ SECONDARY_INSTRUCTIONS = (
 )
 YES_NO_INSTRUCTIONS = "Does the following description apply to this email? {description}"
 
+PROBABILITY_SUM_TOLERANCE = 0.02
+"""Écart toléré au total de 1 d'un choix (arrondis) ; au-delà, la réponse compte comme une
+panne de Jev (v2.1)."""
+
 _RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504, 529})
 _AUTH_STATUS = frozenset({401, 403})
 _MAX_BACKOFF_SECONDS = 30.0
@@ -281,13 +285,25 @@ def _choice_probabilities(
             f"Options inattendues pour « {question} » : reçues {sorted(probabilities)}, "
             f"attendues {sorted(expected)}"
         )
+    if any(not 0 <= value <= 1 for value in probabilities.values()):
+        raise JevError(f"Probabilité hors de [0, 1] pour « {question} » : {probabilities!r}")
+    total = sum(probabilities.values())
+    if abs(total - 1) > PROBABILITY_SUM_TOLERANCE:
+        raise JevError(f"Probabilités de « {question} » dont le total vaut {total:.3f}, pas 1")
     return probabilities
 
 
 def _noul_probability(question: str, answer: Mapping[str, Any]) -> dict[str, float]:
-    if answer.get("type") != "noul" or not isinstance(answer.get("noul"), int | float):
+    value = answer.get("noul")
+    if (
+        answer.get("type") != "noul"
+        or isinstance(value, bool)
+        or not isinstance(value, int | float)
+    ):
         raise JevError(f"Réponse inattendue pour « {question} » : {answer!r}")
-    return {"yes": float(answer["noul"])}
+    if not 0 <= value <= 1:
+        raise JevError(f"Probabilité hors de [0, 1] pour « {question} » : {value!r}")
+    return {"yes": float(value)}
 
 
 @dataclass(frozen=True)

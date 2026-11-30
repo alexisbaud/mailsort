@@ -31,9 +31,10 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import tempfile
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from email.utils import parsedate_to_datetime
@@ -41,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from mailsort.addresses import UserAddresses
+from mailsort.budget import MonthSpend, month_key
 from mailsort.config import (
     REPLY_LABEL_ID,
     REVIEW_LABEL_ID,
@@ -54,6 +56,7 @@ from mailsort.gmail import (
     Gmail,
     GmailAuthError,
     GmailError,
+    GmailLabelInfo,
     GmailMessage,
     GmailNotFoundError,
     GmailQuotaError,
@@ -66,6 +69,7 @@ from mailsort.jev import (
     JevError,
     ask,
     ask_secondary,
+    cost_usd,
     stored_fingerprints,
     to_jev_answers,
 )
@@ -272,8 +276,12 @@ class Classifier:
             user_replied=thread.user_replied,
         ).to_state()
 
+    def _spend(self, input_tokens: int, kind: str) -> None:
+        """Compte un appel à Jev dans la dépense du mois (à appeler dans une transaction)."""
+        self.db.add_spend(month_key(_now()), "jev", kind, cost_usd(input_tokens))
+
     def _classify(
-        self, message_id: str, thread_id: str, *, force: bool = False
+        self, message_id: str, thread_id: str, *, force: bool = False, kind: str = "new"
     ) -> Classified | None:
         """Réponses de Jev pour un mail : reprises de la base si elles sont à jour, sinon
         demandées (puis enregistrées). Renvoie None pour un mail à ignorer (envoyé, brouillon,
@@ -303,6 +311,7 @@ class Classifier:
                     self.db.save_answer(
                         message_id, question, self.fingerprints[question], probabilities
                     )
+                self._spend(result.input_tokens, kind)
             classified.calls += 1
             classified.input_tokens += result.input_tokens
 
@@ -325,6 +334,7 @@ class Classifier:
                         self.fingerprints[TYPE_QUESTION],
                         second.probabilities[SECONDARY_TYPE_QUESTION],
                     )
+                    self._spend(second.input_tokens, kind)
                 classified.calls += 1
                 classified.input_tokens += second.input_tokens
                 probabilities[SECONDARY_TYPE_QUESTION] = second.probabilities[
@@ -387,7 +397,8 @@ class DryRun(Classifier):
         if self._is_own(message_id, record):
             self.report.own += 1
             return
-        classified = self._classify(message_id, thread_id)
+        kind = "background" if record is not None and record.status == "done" else "new"
+        classified = self._classify(message_id, thread_id, kind=kind)
         if classified is None:
             self.report.skipped += 1
             return
@@ -541,6 +552,16 @@ class RunReport:
     """Labels supprimés dans Gmail, reposés sur leurs mails (correction 2)."""
     trashed: int | None = None
     """Mails passés dans la corbeille depuis le passage précédent (None : première photo)."""
+    deferred: Counter[str] = field(default_factory=Counter)
+    """Mails laissés pour plus tard, par raison : `per_pass` (plafond du passage), `budget`
+    (travail de fond, budget du mois atteint), `hard_cap` (nouveaux mails, plafond de
+    sécurité), `jev_down` (Jev ne répond plus pendant ce passage)."""
+    jev_mails: int = 0
+    """Mails envoyés à Jev pendant ce passage."""
+    jev_failures: int = 0
+    """Mails que Jev n'a pas pu noter (erreur ou réponse mal formée)."""
+    spend: MonthSpend | None = None
+    """Dépense du mois à la fin du passage."""
     errors: list[tuple[str, str]] = field(default_factory=list)
     jev_calls: int = 0
     input_tokens: int = 0
@@ -569,6 +590,9 @@ class RunReport:
             "reconciled": self.reconciled,
             "reposted": dict(self.reposted),
             "trashed": self.trashed,
+            "deferred": dict(self.deferred),
+            "jev_mails": self.jev_mails,
+            "jev_failures": self.jev_failures,
             "errors": len(self.errors),
             "jev_calls": self.jev_calls,
             "input_tokens": self.input_tokens,
@@ -613,6 +637,9 @@ class Runner(Classifier):
         self.present: dict[str, set[str]] = {}
         self.trash: set[str] = set()
         self._changes: list[_Change] = []
+        self._jev_down = False
+        self._month = month_key(_now())
+        self._spend_now = self.db.month_spend(self._month)
 
     # --------------------------------------------------------------- préparation
 
@@ -746,8 +773,15 @@ class Runner(Classifier):
         records = self.db.messages()
         applied = self.db.all_applied_labels()
         locks = self.db.all_locks()
+        # Les nouveaux mails d'abord : ils passent avant le travail de fond (plafonds).
+        messages = sorted(
+            messages,
+            key=lambda item: item[0] in records and records[item[0]].status == "done",
+        )
         consecutive = 0
+        jev_consecutive = 0
         for message_id, thread_id in messages:
+            calls_before = self.report.jev_calls
             try:
                 self._process(
                     message_id,
@@ -757,6 +791,8 @@ class Runner(Classifier):
                     locks.get(message_id, {}),
                 )
                 consecutive = 0
+                if self.report.jev_calls > calls_before:
+                    jev_consecutive = 0
             except GmailQuotaError as exc:
                 self.report.stopped = str(exc)
                 log.error("%s", exc)
@@ -765,7 +801,25 @@ class Runner(Classifier):
                 raise
             except GmailNotFoundError:
                 self.report.skipped += 1
-            except (GmailError, JevError, EngineError) as exc:
+            except (JevError, EngineError) as exc:
+                # Jev en panne ou réponse mal formée : le mail reste en attente (jamais en
+                # 🤔 To Review) et sera noté plus tard. Le passage continue sans Jev au-delà
+                # de quelques échecs d'affilée : il reste réussi.
+                self.report.errors.append((message_id, str(exc)))
+                self.report.jev_failures += 1
+                log.error("Jev n'a pas pu noter %s : %s", message_id, exc)
+                with self.db.transaction():
+                    self.db.add_message(message_id, thread_id, None)
+                    self.db.mark_error(message_id, str(exc), keep_pending=True)
+                jev_consecutive += 1
+                if jev_consecutive >= MAX_CONSECUTIVE_ERRORS and not self._jev_down:
+                    self._jev_down = True
+                    log.error(
+                        "%d échecs de Jev d'affilée : plus d'appel à Jev pendant ce passage, "
+                        "les mails à noter attendent le suivant.",
+                        jev_consecutive,
+                    )
+            except GmailError as exc:
                 self.report.errors.append((message_id, str(exc)))
                 log.error("Erreur sur %s : %s", message_id, exc)
                 with self.db.transaction():
@@ -786,7 +840,26 @@ class Runner(Classifier):
             # les verrous sont déjà enregistrés mail par mail).
             with self.db.transaction():
                 self.db.save_trash_photo(self.trash)
+        self.report.spend = self.db.month_spend(self._month)
+        for reason, count in sorted(self.report.deferred.items()):
+            log.warning("%d mail(s) laissé(s) pour plus tard (%s)", count, reason)
         return self.report
+
+    def _jev_gate(self, message_id: str, new: bool) -> str | None:
+        """Raison de ne pas envoyer ce mail à Jev maintenant, ou None s'il peut l'être."""
+        if not (self.force or self._missing_questions(message_id)):
+            return None  # réponses déjà à jour : pas d'appel à Jev
+        if self._jev_down:
+            return "jev_down"
+        limits = self.config.limits
+        if self.report.jev_mails >= limits.jev_mails_per_pass:
+            return "per_pass"
+        spend = self._spend_now
+        if new and spend.hard_cap_reached(limits):
+            return "hard_cap"
+        if not new and spend.budget_reached(limits):
+            return "budget"
+        return None
 
     def _gestures(
         self,
@@ -858,13 +931,25 @@ class Runner(Classifier):
             report.own += 1
             return
 
-        # 1. Gestes d'Alexis : écart entre la photo de Gmail et celle de la base.
+        # Plafonds de coût : un mail qui doit passer par Jev et ne le peut pas maintenant est
+        # laissé tel quel, gestes compris : la photo suivante les retrouvera.
         first_time = record is None or record.status != "done"
+        reason = self._jev_gate(message_id, new=first_time)
+        if reason is not None:
+            report.deferred[reason] += 1
+            return
+
+        # 1. Gestes d'Alexis : écart entre la photo de Gmail et celle de la base.
         rules_before = self.db.applied_rules(message_id) if record is not None else {}
         gestures = self._gestures(message_id, thread_id, record, present, applied, locks)
 
         # 2. Réponses de Jev, puis règles.
-        classified = self._classify(message_id, thread_id, force=self.force)
+        classified = self._classify(
+            message_id, thread_id, force=self.force, kind="new" if first_time else "background"
+        )
+        if classified is not None and classified.calls:
+            report.jev_mails += 1
+            self._spend_now = self.db.month_spend(self._month)
         if classified is None:
             report.skipped += 1
             return
@@ -1146,3 +1231,81 @@ def notes_summary(config: Config, rows: Iterable[Row]) -> list[NoteCount]:
 def default_csv_path(now: datetime | None = None) -> Path:
     stamp = (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
     return Path(f"dry-run-{stamp}.csv")
+
+
+# ======================================================= aperçu de la synchronisation
+
+
+class ReadOnlyGmail:
+    """Gmail en lecture seule, pour l'aperçu de la synchronisation : chaque écriture est
+    notée, jamais faite. Un label qui serait créé reçoit un identifiant fictif, qu'aucun mail
+    ne porte."""
+
+    PREFIX = "aperçu:"
+
+    def __init__(self, box: Gmail):
+        self._box = box
+        self.writes: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = []
+        self._simulated: dict[str, set[str]] = {}
+        """Label fictif → mails sur lesquels il serait posé (label supprimé à recréer)."""
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._box, name)
+
+    def list_messages(
+        self,
+        query: str | None = None,
+        limit: int | None = None,
+        *,
+        label_ids: Sequence[str] | None = None,
+        include_spam_trash: bool = False,
+    ) -> Iterator[tuple[str, str]]:
+        if label_ids and any(i.startswith(self.PREFIX) for i in label_ids):
+            wanted = set.intersection(*(self._simulated.get(i, set()) for i in label_ids))
+            return iter([(message_id, "") for message_id in sorted(wanted)])
+        return self._box.list_messages(
+            query, limit, label_ids=label_ids, include_spam_trash=include_spam_trash
+        )
+
+    def modify_labels(self, message_id: str, add: Sequence[str], remove: Sequence[str]) -> None:
+        self.writes.append((message_id, tuple(add), tuple(remove)))
+        for label_id in add:
+            if label_id.startswith(self.PREFIX):
+                self._simulated.setdefault(label_id, set()).add(message_id)
+
+    def create_label(self, name: str, **kwargs: Any) -> GmailLabelInfo:
+        return GmailLabelInfo(id=f"{self.PREFIX}{name}", name=name)
+
+    def rename_label(self, label_id: str, name: str) -> None:
+        return None
+
+    def delete_label(self, label_id: str) -> None:
+        return None
+
+
+def preview_sync(
+    box: Gmail,
+    client: JevClient,
+    db: Database,
+    config: Config,
+    query: str | None,
+    limit: int | None,
+    *,
+    user_addresses: Iterable[str] = (),
+) -> RunReport:
+    """Ce que ferait un vrai passage (labels, intentions, corrections, gestes annulés, To Reply,
+    mails d'Alexis), sans rien écrire : ni dans Gmail, ni dans la base. Le passage tourne sur
+    une copie de la base, jetée ensuite, avec Gmail en lecture seule."""
+    with tempfile.TemporaryDirectory(prefix="mailsort-apercu-") as tmp:
+        copy = Path(tmp) / "apercu.db"
+        db.copy_to(copy)
+        with Database.open(copy) as scratch:
+            runner = Runner(
+                ReadOnlyGmail(box),  # type: ignore[arg-type]
+                client,
+                scratch,
+                config,
+                user_addresses=user_addresses,
+            )
+            report = runner.run(runner.prepare(query, limit))
+    return report
