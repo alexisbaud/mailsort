@@ -17,13 +17,13 @@ from mailsort.sorter import MAX_CONSECUTIVE_ERRORS, Runner
 LABELS_YAML = Path(__file__).resolve().parent.parent / "labels.yaml"
 CONFIG = load_config(LABELS_YAML)
 
-PAY = "Types/💳 Payments"
-MARKETING = "Types/📣 Marketing"
-BANKING = "Domains/🏦 Banking & Investments"
-FAMILY = "Domains/👨‍👩‍👧 Family & Friends"
-REPLY = "Actions/✉️ To Reply"
-DELETABLE = "Actions/🗑️ Deletable"
-REVIEW = "Actions/🤔 To Review"
+PAY = "01-Types/💳 Payments"
+MARKETING = "01-Types/📣 Marketing"
+BANKING = "03-Domains/🏦 Banking & Investments"
+FAMILY = "03-Domains/👨‍👩‍👧 Family & Friends"
+REPLY = "02-Actions/✉️ To Reply"
+DELETABLE = "02-Actions/🗑️ Deletable"
+REVIEW = "02-Actions/🤔 To Review"
 
 SCRIPTS = {
     "Facture": {
@@ -108,7 +108,7 @@ def test_first_run_creates_labels_and_applies_them(db):
     _, report, _ = sort(service, db)
 
     names = set(service.user_labels.values())
-    assert {"Types", "Domains", "Actions"} <= names
+    assert {"01-Types", "02-Actions", "03-Domains"} <= names
     assert {PAY, MARKETING, BANKING, REPLY, DELETABLE, REVIEW} <= names
     assert len(names) == 3 + len(CONFIG.labels)
 
@@ -285,12 +285,40 @@ def test_renamed_label_keeps_its_mails(db, tmp_path):
     config = config_with(tmp_path, rename)
     service.calls.clear()
     _, report, fake = sort(service, db, config=config)
-    assert service.user_labels[gmail_id] == "Types/💳 Paiements"
-    assert report.sync.renamed == [(PAY, "Types/💳 Paiements")]
+    assert service.user_labels[gmail_id] == "01-Types/💳 Paiements"
+    assert report.sync.renamed == [(PAY, "01-Types/💳 Paiements")]
     assert service.count("messages.modify") == 0
-    assert "Types/💳 Paiements" in service.names_on("m1")
+    assert "01-Types/💳 Paiements" in service.names_on("m1")
     # Le nom fait partie de la question : seuls les types sont reposés.
     assert {tuple(r["questions"]) for r in fake.requests} == {(TYPE_QUESTION,)}
+
+
+def test_renamed_parents_move_all_labels_without_asking_jev(db, tmp_path):
+    """Changer les parents renomme tous les labels, sans toucher aux mails ni appeler Jev."""
+    service = mailbox()
+    sort(service, db)
+    gmail_id = service.label_id(PAY)
+    old_parent = service.label_id("01-Types")
+
+    def reparent(raw):
+        raw["settings"]["parents"] = {
+            "type": "Types",
+            "domain": "Domains",
+            "action": "Actions",
+            "cleanup": "Actions",
+            "system": "Actions",
+        }
+
+    service.calls.clear()
+    _, report, fake = sort(service, db, config=config_with(tmp_path, reparent))
+    assert service.user_labels[gmail_id] == "Types/💳 Payments"
+    assert {"Types", "Domains", "Actions"} <= set(report.sync.created)
+    assert len(report.sync.renamed) == len(CONFIG.labels)
+    assert service.user_labels[old_parent] == "01-Types"  # l'ancien parent reste, vide
+    assert service.count("messages.modify") == 0
+    assert "Types/💳 Payments" in service.names_on("m1")
+    assert fake.requests == []
+    assert report.corrections == []
 
 
 def test_label_deleted_in_gmail_is_recreated(db):
@@ -314,7 +342,7 @@ def test_existing_label_with_same_name_is_adopted(db):
 def test_rename_conflict_stops_before_touching_mails(db, tmp_path):
     service = mailbox()
     sort(service, db)
-    service.labels().create(userId="me", body={"name": "Types/💳 Paiements"}).execute()
+    service.labels().create(userId="me", body={"name": "01-Types/💳 Paiements"}).execute()
 
     def rename(raw):
         next(lb for lb in raw["labels"] if lb["id"] == "payments")["name"] = "💳 Paiements"
@@ -347,7 +375,7 @@ def test_label_removed_from_file_is_reported(db, tmp_path):
 
     _, report, _ = sort(service, db, config=config_with(tmp_path, drop))
     assert report.sync.orphans == ["health"]
-    assert "Domains/🩺 Health" in service.user_labels.values()
+    assert "03-Domains/🩺 Health" in service.user_labels.values()
 
 
 def test_color_refused_by_gmail_creates_label_without_color(db, monkeypatch):

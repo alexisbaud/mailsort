@@ -26,12 +26,12 @@ settings:
   yes_no_min_by_family:      # seuil d'une famille, à la place de yes_no_min
     domain: 0.70
   doubt_min: 0.50            # entre doubt_min et le seuil : doute noté, label non posé
-  parents:                   # label parent Gmail de chaque famille
-    type: Types
-    domain: Domains
-    action: Actions
-    cleanup: Actions
-    system: Actions
+  parents:                   # label parent Gmail de chaque famille (numéroté pour l'ordre dans Gmail)
+    type: 01-Types
+    domain: 03-Domains
+    action: 02-Actions
+    cleanup: 02-Actions
+    system: 02-Actions
   visibility:                # appliquée seulement à la création du label
     type:    {label_list: show,           message_list: show}
     domain:  {label_list: show_if_unread, message_list: show}

@@ -80,7 +80,7 @@ def test_trash_photo_is_kept_and_compared(db):
     assert db.trash_photo() == {"m2"}
     # Corbeille : rien n'est conclu avant l'apprentissage (v2), ses labels ne bougent pas.
     assert report.corrections == []
-    assert service.names_on("m2") == {"Types/📣 Marketing", "Actions/🗑️ Deletable"}
+    assert service.names_on("m2") == {"01-Types/📣 Marketing", "02-Actions/🗑️ Deletable"}
 
     _, report, _ = sort(service, db)
     assert report.trashed == 0

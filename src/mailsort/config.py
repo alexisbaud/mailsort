@@ -174,7 +174,7 @@ class Config(_Strict):
         return self.settings.yes_no_min_by_family.get(label.family, self.settings.yes_no_min)
 
     def full_name(self, label: Label) -> str:
-        """Nom complet du label dans Gmail, par exemple « Types/💳 Payments »."""
+        """Nom complet du label dans Gmail, par exemple « 01-Types/💳 Payments »."""
         return f"{self.settings.parents[label.family]}/{label.name}"
 
     # -------------------------------------------------------------- empreintes

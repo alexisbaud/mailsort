@@ -89,7 +89,7 @@ uv run mailsort run -q "newer_than:7d"  # un petit lot, pour tester
 uv run mailsort run --csv               # écrit aussi run-….csv : mails modifiés, labels ajoutés et retirés
 ```
 
-Le premier passage crée les labels Gmail (`Types/…`, `Domains/…`, `Actions/…`) avec leur couleur
+Le premier passage crée les labels Gmail (`01-Types/…`, `02-Actions/…`, `03-Domains/…`) avec leur couleur
 et leur visibilité. Ensuite, chaque passage :
 
 - renomme dans Gmail un label renommé dans `labels.yaml` (les mails le gardent) ; un label
