@@ -23,7 +23,7 @@ suffixe `.example` et le remplir. Les fichiers réels sont ignorés par git.
 
 | Modèle | Fichier réel | Contenu |
 | --- | --- | --- |
-| `.env.example` | `.env` | Clé Jev, version de Jev, chemins, adresses de l'utilisateur |
+| `.env.example` | `.env` | Clés Jev et Claude, version de Jev, chemins, adresses de l'utilisateur |
 | `credentials.json.example` | `credentials.json` | Client OAuth Google (téléchargé depuis la console) |
 | — | `token.json` | Jeton Gmail, écrit par `mailsort auth` (droits 600) |
 
@@ -109,6 +109,60 @@ et leur visibilité. Ensuite, chaque passage :
   l'adresse du compte Gmail) et ne touche plus aux labels déjà posés dessus ;
 - ne touche jamais à tes propres labels ni à un label qu'il n'a pas posé.
 
+**Apprentissage** (spec v2). Le programme apprend de tes corrections, sans jamais modifier
+`labels.yaml` :
+
+- **seuils appris** : pour chaque expéditeur (le domaine principal, ou l'adresse complète pour
+  une messagerie grand public) et chaque label corrigé, un seuil placé directement à partir de
+  toutes ses corrections. Exemple : une facture notée Payments 0,43 que tu ajoutes à 💳 Payments
+  donne un seuil de 0,41 pour cet expéditeur. Le seuil s'applique aussitôt à ses autres mails,
+  anciens compris, dans le même passage et sans appeler Jev. Si tes corrections se contredisent,
+  l'expéditeur est séparé pour ce label seulement : par adresse, puis par nom affiché ;
+- **types** : un mail qui ressemble (profil de types proche) à un mail dont tu as corrigé les
+  types, chez le même expéditeur, reçoit les types que tu y as laissés ; sinon, les règles des
+  types suivent le seuil appris de chaque type. Jamais plus de 2 types ;
+- **corbeille** : mettre à la corbeille un mail déjà trié, reçu il y a moins de 90 jours, compte
+  comme une acceptation de 🗑️ Deletable (sauf mail protégé : Payments, Official Documents,
+  Tickets & Bookings, Family & Friends). Le sortir de la corbeille annule. Au-delà de
+  100 suppressions dans un passage, les suivantes ne comptent pas ; le spam est ignoré ;
+- **🤔 To Review** : retirer To Review sans rien ajouter (« vu, aucun label ») fait que les mails
+  qui lui ressemblent, chez le même expéditeur, n'y vont plus ;
+- **corrections en masse** : plus de 50 corrections sur un même label en un passage sont mises
+  en quarantaine (gardées sur tes mails, sans rien apprendre), avec une alerte
+  `quarantine:<label>` ; `mailsort corrections release` les libère si c'étaient de vraies
+  corrections ;
+- **place** : au-delà de 50 Mo de texte gardé (`limits.corrections_max_mb`), les corrections
+  les plus anciennes qui ne servent plus sont supprimées (le label reste verrouillé sur le mail).
+- **dossiers Claude** : quand au moins 2 expéditeurs restent incohérents sur un même label (ou
+  un expéditeur seul avec au moins 4 corrections qui se croisent), le programme demande à Claude
+  (`claude-sonnet-5-5`, clé `ANTHROPIC_API_KEY`) une meilleure description générique ou une note
+  pour ces expéditeurs. Au plus un appel par label tous les 7 jours, dans le budget Claude du mois
+  (`limits.claude_monthly_budget_usd`, 10 $). La réponse passe des contrôles (anglais, structure
+  « Not: … », aucune marque ni expéditeur), puis Jev la vérifie : elle n'est adoptée que si elle
+  rend justes plus de mails corrigés, n'en rend aucun faux et change moins de 10 % (et moins de
+  100) des autres mails. Ce qui est adopté vit en base, visible dans `labels.learned.yaml` (à
+  côté de la base, régénéré à chaque passage) ; `labels.yaml` n'est jamais modifié, et une
+  description que tu y changes l'emporte. Sans clé, le tri marche normalement et les dossiers
+  attendent.
+
+Les réglages sont dans la section facultative `learning` de `labels.yaml` (`margin` 0,02, `min`
+0,30, `max` 0,95, `deletion_max_age_days`, `deletions_per_pass`, `mass_correction_threshold`,
+`neighbor_max_distance` 0,15, `consumer_domains`) ; ceux des dossiers, dans la section
+facultative `claude` (`min_senders` 2, `note_only_min_corrections` 4, `days_between_calls` 7,
+`max_impact_ratio` 0,10, `max_impact_mails` 100, `down_after_failures` 3). Le journal écrit chaque seuil appris créé ou
+modifié, avec le nombre de mails dont les labels changent.
+
+**Nouvelle version.** Au début de chaque passage, `labels.yaml` est comparé à celui du passage
+précédent : rien d'appris ne se perd. Une description que tu modifies l'emporte sur la
+description apprise, qui est archivée (ses notes d'expéditeur sont gardées) ; si tu reprends
+exactement le texte appris, il est adopté sans rien redemander à Jev. Un label supprimé ou qui
+change de famille voit sa version apprise archivée. Les exceptions apprises d'une paire interdite
+modifiée repartent de zéro. Quand tout doit être renoté (nouvelle version de Jev, type ajouté ou
+retiré), les mails corrigés passent en premier. Le journal dit ce qui a été gardé, abandonné ou
+archivé. Avant de modifier une description, voir `CLAUDE.md`.
+
+Le bilan d'un passage se lit ainsi : « 995 mails vérifiés · 0 envoyé à Jev · 0 modifié ».
+
 Avant chaque écriture dans Gmail, le programme enregistre son intention en base : si un passage
 s'arrête entre les deux, le suivant vérifie ce que Gmail porte vraiment et ne prend jamais son
 propre geste pour une correction.
@@ -147,10 +201,18 @@ pendant un passage.
 | `mailsort run` | Passage de tri (le timer du VPS le lance 3 fois par jour) | oui |
 | `mailsort run --dry-run` | Passage à blanc : rien n'est écrit dans Gmail ni dans les décisions | oui (garde les réponses de Jev) |
 | `mailsort resort --all` | Repose toutes les questions à Jev, en gardant tes corrections | oui |
-| `mailsort eval [--compare "Label Gmail=id"]` | Compare le classement à un label Gmail existant, sans rien modifier | oui (garde les réponses de Jev) |
+| `mailsort eval [--compare "Label Gmail=id"]` | Accord avec tes corrections (seuils par défaut, puis apprentissage) ; avec `--compare`, compare aussi le classement à un label Gmail existant. Rien n'est modifié | oui (garde les réponses de Jev) |
 | `mailsort labels delete <id> --confirm` | Supprime de Gmail un label retiré de `labels.yaml` | oui |
 | `mailsort status` | Dernier passage, dernière erreur, accès Gmail, dépense du mois, mails en attente, place prise, sauvegardes, alertes ouvertes (sans se connecter à Gmail) | non |
 | `mailsort corrections` | Liste tes corrections par label, avec la probabilité donnée par Jev | non |
+| `mailsort corrections --summary` | Synthèse : labels les plus corrigés et dans quel sens, suppressions à part, paires autorisées chez 2 à 4 expéditeurs | non |
+| `mailsort corrections release [label]` | Libère les corrections en quarantaine : elles sont apprises au passage suivant | oui |
+| `mailsort learned thresholds` | Seuils appris par expéditeur et par label, expéditeurs incohérents, paires autorisées | non |
+| `mailsort learned notes` | Descriptions apprises et notes d'expéditeur, dossiers Claude en cours | non |
+| `mailsort learned propose <label> [--force] [--no-verify] [--max-mails N] [--show]` | Joue un dossier Claude à blanc : vrai appel à Claude, contrôles, vérification par Jev, rien d'enregistré ni d'écrit dans Gmail (à lancer sur une copie de la base) | oui |
+| `mailsort learned ignore <expéditeur>` | Exclut un expéditeur (domaine, adresse, ou « adresse\|nom affiché ») de l'apprentissage ; ses corrections restent verrouillées | oui |
+| `mailsort learned unignore <expéditeur>` | Le réintègre, à partir de ses corrections existantes | oui |
+| `mailsort learned rollback <label>` | Revient à la version apprise précédente (descriptions et notes de Claude seulement) ; pas de nouveau dossier sans nouvelles corrections | oui |
 | `mailsort db backup [--keep N]` | Sauvegarde la base à chaud dans `backups/`, à côté d'elle (10 gardées) | non (voir « Sauvegardes ») |
 | `mailsort labels check`, `messages`, `explain`, `classify`, `clean` | Lecture seule | non |
 
@@ -170,6 +232,22 @@ Sur le VPS : `site mailsort run --rm mailsort status`.
   sur une base d'une version plus récente du programme, ce qui permet de revenir en arrière.
 - Les sauvegardes contiennent les mêmes données que la base : elles restent sur le VPS, à côté
   d'elle.
+
+## Liste des suffixes publics
+
+Pour regrouper les mails par expéditeur, le programme trouve le domaine principal d'une adresse
+(`notifications.impots.gouv.fr` donne `impots.gouv.fr`) avec la Public Suffix List de Mozilla,
+embarquée dans `src/mailsort/data/public_suffix_list.dat` (licence MPL 2.0, voir
+`src/mailsort/data/LICENSES.md`). Rien n'est téléchargé pendant un passage ; `mailsort status`
+affiche la version en place. Pour la mettre à jour (quelques fois par an suffit) :
+
+```bash
+curl -sSfL -A "mailsort-build" -o src/mailsort/data/public_suffix_list.dat https://publicsuffix.org/list/public_suffix_list.dat
+uv run pytest tests/test_senders.py
+```
+
+puis une PR comme pour tout changement : la nouvelle liste part avec l'image. Un changement de
+la liste peut regrouper autrement quelques expéditeurs : leurs seuils appris sont recalculés.
 
 ## Image Docker (pour le VPS)
 
@@ -202,6 +280,9 @@ mailsort n'envoie ni résumé ni information.
 | Alerte `jev-down` (importante) | Aucun appel à Jev réussi pendant 3 passages d'affilée ; résolue dès que Jev répond |
 | Alerte `config` (importante) | `labels.yaml` invalide (fichier et ligne) ; résolue dès qu'il se charge de nouveau |
 | Alerte `jev-budget` (importante) | Budget Jev du mois atteint, travail de fond arrêté ; résolue le mois suivant |
+| Alerte `quarantine:<label>` (importante) | Plus de 50 corrections sur un label en un passage ; résolue à la libération (`corrections release`) ou au bout de 7 jours |
+| Alerte `claude-down` (importante) | 3 appels à Claude d'affilée en échec (dossiers d'apprentissage) ; résolue au prochain appel réussi |
+| Alerte `claude-budget` (importante) | Budget Claude du mois atteint, dossiers en attente ; résolue le mois suivant |
 
 Sans `MAILSORT_MONITOR_DIR`, ou si le dossier n'existe pas (sur le Mac), rien n'est écrit. Une
 erreur d'écriture ne fait jamais échouer un passage : un passage raté se termine de toute façon

@@ -23,6 +23,8 @@ from typing import Annotated, Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from mailsort.senders import DEFAULT_CONSUMER_DOMAINS
+
 Family = Literal["type", "domain", "action", "cleanup", "system"]
 YesNoFamily = Literal["domain", "action", "cleanup"]
 FAMILIES: tuple[str, ...] = ("type", "domain", "action", "cleanup", "system")
@@ -31,6 +33,8 @@ YES_NO_FAMILIES = frozenset({"domain", "action", "cleanup"})
 REVIEW_LABEL_ID = "to_review"
 REPLY_LABEL_ID = "to_reply"
 """Label retiré dès que le dernier message du fil vient de l'utilisateur (règle 6)."""
+DELETABLE_LABEL_ID = "deletable"
+"""Label qu'une mise à la corbeille accepte (spec v2, « Suppressions et 🗑️ Deletable »)."""
 TYPE_QUESTION = "@types"
 """Clé de l'empreinte partagée par tous les types (un `id` de label ne peut pas contenir `@`)."""
 SECONDARY_TYPE_QUESTION = "@types:secondary"
@@ -119,6 +123,51 @@ class Limits(_Strict):
     qui ne servent plus sont supprimées."""
 
 
+class Learning(_Strict):
+    """Réglages de l'apprentissage (spec v2). Section facultative de `labels.yaml`."""
+
+    margin: float = Field(0.02, ge=0, le=0.2)
+    """Écart entre une note corrigée et le seuil appris."""
+    min: Probability = 0.30
+    """Borne basse d'un seuil appris."""
+    max: Probability = 0.95
+    """Borne haute d'un seuil appris."""
+    deletion_max_age_days: int = Field(90, ge=1)
+    """Une mise à la corbeille ne compte que pour un mail reçu depuis moins longtemps."""
+    deletions_per_pass: int = Field(100, ge=0)
+    """Au-delà, les suppressions d'un même passage ne comptent pas (« grand ménage »)."""
+    mass_correction_threshold: int = Field(50, ge=1)
+    """Au-delà de ce nombre de corrections sur un même label en un passage, toutes celles de ce
+    passage sur ce label sont mises en quarantaine (v2.1, correction 10)."""
+    neighbor_max_distance: Probability = 0.15
+    """Distance de profil au-delà de laquelle un mail corrigé n'est plus « proche »."""
+    consumer_domains: tuple[str, ...] = DEFAULT_CONSUMER_DOMAINS
+    """Messageries grand public : chaque adresse complète y est un expéditeur à part."""
+
+    @field_validator("consumer_domains")
+    @classmethod
+    def _lower(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(sorted({d.strip().casefold() for d in value if d.strip()}))
+
+
+class ClaudeSettings(_Strict):
+    """Dossiers Claude (spec v2, « Incohérences répétées »). Section facultative de
+    `labels.yaml`."""
+
+    min_senders: int = Field(2, ge=2)
+    """Expéditeurs incohérents sur un même label à partir desquels un dossier s'ouvre."""
+    note_only_min_corrections: int = Field(4, ge=2)
+    """Corrections qui se croisent chez un expéditeur seul pour un dossier « note seulement »."""
+    days_between_calls: int = Field(7, ge=0)
+    """Délai entre deux appels à Claude pour un même label ; un dossier attend dans la file."""
+    max_impact_ratio: float = Field(0.10, gt=0, le=1)
+    """Une proposition change les labels de moins de cette part des mails non corrigés…"""
+    max_impact_mails: int = Field(100, ge=1)
+    """… et de moins de ce nombre de mails."""
+    down_after_failures: int = Field(3, ge=1)
+    """Échecs d'affilée de l'appel à Claude avant l'alerte `claude-down`."""
+
+
 class Label(_Strict):
     id: str = Field(pattern=r"^[a-z][a-z0-9_]*$")
     name: str = Field(min_length=1)
@@ -150,6 +199,8 @@ class Label(_Strict):
 class Config(_Strict):
     settings: Settings
     limits: Limits = Field(default_factory=Limits)
+    learning: Learning = Field(default_factory=Learning)
+    claude: ClaudeSettings = Field(default_factory=ClaudeSettings)
     labels: tuple[Label, ...]
 
     # ------------------------------------------------------------------ accès
@@ -174,6 +225,13 @@ class Config(_Strict):
         if label.threshold is not None:
             return label.threshold
         return self.settings.yes_no_min_by_family.get(label.family, self.settings.yes_no_min)
+
+    def default_threshold(self, label: Label) -> float:
+        """Seuil par défaut d'un label, point de départ des seuils appris (spec v2) : celui de la
+        pose directe pour un type, le seuil oui/non effectif sinon."""
+        if label.family == "type":
+            return self.settings.types.primary_min
+        return self.threshold_for(label)
 
     def full_name(self, label: Label) -> str:
         """Nom complet du label dans Gmail, par exemple « 01-Types/💳 Payments »."""

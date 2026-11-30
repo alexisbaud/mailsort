@@ -57,14 +57,20 @@ def test_foreign_keys_enforced(db):
 
 def test_no_mail_text_is_stored(db):
     """Garantie de confidentialité : seul le texte nettoyé d'un mail corrigé est gardé
-    (`corrections.clean_text`, v2.1 correction 6) ; aucune autre colonne ne peut en contenir."""
-    forbidden = {"body", "text", "content", "subject", "snippet", "sender", "from", "html"}
+    (`corrections.clean_text`, v2.1 correction 6) ; aucune autre colonne ne peut en contenir.
+    L'expéditeur, lui, est gardé en clair depuis la v2 (apprentissage), dans ces tables
+    seulement."""
+    forbidden = {"body", "text", "content", "subject", "snippet", "from", "html"}
+    sender_tables = {"senders", "learned_thresholds", "pair_exceptions", "dossiers"}
+    sender_tables |= {"ignored_senders"}
     tables = [
         row[0] for row in db._conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
     ]
     for table in tables:
         columns = {row[1] for row in db._conn.execute(f"PRAGMA table_info({table})")}
         assert not columns & forbidden, (table, columns & forbidden)
+        if table not in sender_tables:
+            assert not columns & {"sender", "address"}, table
         text_columns = {c for c in columns if "text" in c}
         if table != "corrections":
             assert not text_columns, (table, text_columns)

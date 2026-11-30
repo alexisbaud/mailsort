@@ -20,6 +20,7 @@ from typing import Any
 
 import httpx
 
+from mailsort.clean import CLEAN_VERSION
 from mailsort.config import SECONDARY_TYPE_QUESTION, TYPE_QUESTION, Config, Label
 from mailsort.engine import (
     NONE_OPTION,
@@ -51,6 +52,13 @@ SECONDARY_INSTRUCTIONS = (
     "This email has already been classified as {winner}. Is it also one of the following?"
 )
 YES_NO_INSTRUCTIONS = "Does the following description apply to this email? {description}"
+NOTE_LINE = "Note for emails from this sender: {note}"
+"""Note d'expéditeur (spec v2), ajoutée à la suite de la description pour ses seuls mails."""
+
+
+def with_note(description: str, note: str | None) -> str:
+    return description if not note else f"{description} {NOTE_LINE.format(note=note)}"
+
 
 PROBABILITY_SUM_TOLERANCE = 0.02
 """Écart toléré au total de 1 d'un choix (arrondis) ; au-delà, la réponse compte comme une
@@ -231,9 +239,15 @@ def plain_name(label: Label) -> str:
     return re.sub(r"^[^\w]+", "", label.name).strip() or label.id
 
 
-def type_question(config: Config, *, exclude: str | None = None) -> dict[str, Any]:
-    """Choix de type ; avec `exclude`, la variante du second passage sans le type gagnant."""
-    criteria: dict[str, str] = {t.id: t.description for t in config.types if t.id != exclude}
+def type_question(
+    config: Config, *, exclude: str | None = None, notes: Mapping[str, str] | None = None
+) -> dict[str, Any]:
+    """Choix de type ; avec `exclude`, la variante du second passage sans le type gagnant. Une
+    note d'expéditeur (spec v2) s'ajoute au texte de l'option concernée."""
+    notes = notes or {}
+    criteria: dict[str, str] = {
+        t.id: with_note(t.description, notes.get(t.id)) for t in config.types if t.id != exclude
+    }
     criteria[NONE_CHOICE] = config.settings.types.none_description
     if exclude is None:
         instructions = TYPE_INSTRUCTIONS
@@ -242,21 +256,26 @@ def type_question(config: Config, *, exclude: str | None = None) -> dict[str, An
     return {"type": "choice", "instructions": instructions, "criteria": criteria}
 
 
-def yes_no_question(label: Label) -> dict[str, Any]:
+def yes_no_question(label: Label, note: str | None = None) -> dict[str, Any]:
+    """Question oui/non ; une note d'expéditeur (spec v2) suit la description."""
     return {
         "type": "noul",
-        "instructions": YES_NO_INSTRUCTIONS.format(description=label.description),
+        "instructions": YES_NO_INSTRUCTIONS.format(description=with_note(label.description, note)),
     }
 
 
 def stored_fingerprints(config: Config, model: str) -> dict[str, str]:
     """Empreinte enregistrée pour chaque question : celle de la configuration, plus la version
-    de Jev et celle des consignes. Changer l'une d'elles fait reposer la question."""
+    de Jev, celle des consignes et celle du nettoyage du texte. Changer l'une d'elles fait
+    reposer la question."""
     user = config.settings.user.full_name if config.settings.user else None
+    versions: list[object] = [model, PROMPT_VERSION, user]
+    if CLEAN_VERSION > 1:
+        # La version 1 du nettoyage n'entre pas dans l'empreinte : les réponses déjà en base
+        # restent à jour. Toute version suivante fait reposer les questions.
+        versions.append(CLEAN_VERSION)
     return {
-        question: hashlib.sha256(
-            json.dumps([fingerprint, model, PROMPT_VERSION, user]).encode()
-        ).hexdigest()[:16]
+        question: hashlib.sha256(json.dumps([fingerprint, *versions]).encode()).hexdigest()[:16]
         for question, fingerprint in config.question_fingerprints().items()
     }
 
@@ -315,15 +334,21 @@ class AskResult:
 
 
 def ask(
-    client: JevClient, config: Config, state: Mapping[str, Any], questions: Iterable[str]
+    client: JevClient,
+    config: Config,
+    state: Mapping[str, Any],
+    questions: Iterable[str],
+    notes: Mapping[str, str] | None = None,
 ) -> AskResult:
-    """Pose en un seul appel les questions demandées (`TYPE_QUESTION` et/ou des id oui/non)."""
+    """Pose en un seul appel les questions demandées (`TYPE_QUESTION` et/ou des id oui/non),
+    avec les notes de l'expéditeur du mail (label → note)."""
+    notes = notes or {}
     payload: dict[str, dict[str, Any]] = {}
     for question in questions:
         if question == TYPE_QUESTION:
-            payload[question] = type_question(config)
+            payload[question] = type_question(config, notes=notes)
         else:
-            payload[question] = yes_no_question(config.by_id[question])
+            payload[question] = yes_no_question(config.by_id[question], notes.get(question))
     if not payload:
         return AskResult({}, client.model, 0)
 
@@ -342,12 +367,17 @@ def ask(
 
 
 def ask_secondary(
-    client: JevClient, config: Config, state: Mapping[str, Any], request: SecondaryRequest
+    client: JevClient,
+    config: Config,
+    state: Mapping[str, Any],
+    request: SecondaryRequest,
+    notes: Mapping[str, str] | None = None,
 ) -> AskResult:
     """Second passage des types, sans le type gagnant."""
     question = SECONDARY_TYPE_QUESTION
     response = client.system_one(
-        with_user(config, state), {question: type_question(config, exclude=request.winner)}
+        with_user(config, state),
+        {question: type_question(config, exclude=request.winner, notes=notes)},
     )
     answer = response.answers.get(question)
     if answer is None:

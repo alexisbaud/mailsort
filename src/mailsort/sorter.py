@@ -43,7 +43,9 @@ from typing import Any
 
 from mailsort.addresses import UserAddresses
 from mailsort.budget import MonthSpend, month_key
+from mailsort.claude import ClaudeClient
 from mailsort.config import (
+    DELETABLE_LABEL_ID,
     REPLY_LABEL_ID,
     REVIEW_LABEL_ID,
     SECONDARY_TYPE_QUESTION,
@@ -51,8 +53,19 @@ from mailsort.config import (
     Config,
 )
 from mailsort.db import Database, MessageRecord
-from mailsort.engine import NONE_OPTION, Decision, EngineError, decide, secondary_request
+from mailsort.dossiers import DossierEvents, DossierWork
+from mailsort.engine import (
+    NO_ADJUSTMENTS,
+    NONE_OPTION,
+    Adjustments,
+    Decision,
+    EngineError,
+    decide,
+    forbidden_pair,
+    secondary_request,
+)
 from mailsort.gmail import (
+    DEFAULT_QUERY,
     Gmail,
     GmailAuthError,
     GmailError,
@@ -74,7 +87,19 @@ from mailsort.jev import (
     to_jev_answers,
 )
 from mailsort.labelsync import LabelSyncError, SyncResult, sync_labels
+from mailsort.learning import (
+    Knowledge,
+    LearningData,
+    ThresholdChange,
+    current_note,
+    describe_change,
+    domain_key,
+    threshold_changes,
+)
 from mailsort.prepare import summarize
+from mailsort.senders import Sender, parse_from
+from mailsort.upgrade import reconcile
+from mailsort.versions import Learned, QuestionFingerprints
 
 log = logging.getLogger("mailsort")
 
@@ -99,6 +124,8 @@ def reply_too_old(config: Config, internal_date: int | None, now: float) -> bool
 
 REPOST_STATE = "repost_pending"
 """Labels supprimés dans Gmail dont la remise sur leurs mails n'est pas terminée."""
+VANISHED_STATE = "vanished_messages"
+"""Mails connus supprimés définitivement, déjà notés dans le journal."""
 
 
 def _now() -> float:
@@ -125,6 +152,10 @@ class DryRunReport:
     """Mails classés sans appeler Jev, grâce aux réponses déjà enregistrées."""
     stopped: str | None = None
     """Raison de l'arrêt anticipé du passage (trop d'erreurs d'affilée), sinon None."""
+    learned_mails: int = 0
+    """Mails dont les labels diffèrent de ceux des seuils par défaut, grâce à l'apprentissage."""
+    learned: Counter[str] = field(default_factory=Counter)
+    """Ces écarts par label : « +payments » (posé grâce à l'apprentissage), « -deletable »."""
 
 
 @dataclass(frozen=True)
@@ -139,6 +170,9 @@ class Row:
     probabilities: dict[str, dict[str, float]]
     added: tuple[str, ...] = ()
     removed: tuple[str, ...] = ()
+    # Ce que l'apprentissage change par rapport aux seuils par défaut (vide s'il ne change rien).
+    learned_added: frozenset[str] = frozenset()
+    learned_removed: frozenset[str] = frozenset()
 
     @property
     def in_review(self) -> bool:
@@ -177,6 +211,8 @@ class Classified:
     input_tokens: int = 0
     own: bool = False
     """Mail envoyé depuis une des adresses d'Alexis : ni envoyé à Jev, ni trié."""
+    adjustments: Adjustments = NO_ADJUSTMENTS
+    """Ce que l'apprentissage change pour ce mail (spec v2)."""
 
 
 class Classifier:
@@ -194,14 +230,22 @@ class Classifier:
         self.box = box
         self.client = client
         self.db = db
-        self.config = config
-        self.fingerprints = stored_fingerprints(config, client.model)
+        self.base_config = config
+        """`labels.yaml` tel qu'Alexis l'a écrit."""
+        self.learned = Learned.load(db, config)
+        self.config = self.learned.effective_config(config)
+        """`labels.yaml` avec les descriptions apprises (spec v2)."""
+        self.fingerprints = QuestionFingerprints(
+            stored_fingerprints(self.config, client.model), self.config, self.learned
+        )
         self.user_addresses = [box.profile_email(), *user_addresses]
         self.addresses = UserAddresses(self.user_addresses)
         self._threads: dict[str, ThreadInfo] = {}
         self._sent_threads: set[str] | None = None
         self._own_threads: set[str] | None = None
         self._addresses_checked = False
+        self.knowledge = Knowledge.build(LearningData.load(db), config, self.fingerprints)
+        """Ce qui est appris (spec v2), recalculé par le vrai passage à chaque passage."""
 
     def list_messages(self, query: str | None, limit: int | None) -> list[tuple[str, str]]:
         return list(self.box.list_messages(query, limit))
@@ -212,11 +256,24 @@ class Classifier:
             return sum(1 for _ in messages)
         return sum(1 for message_id, _ in messages if self._missing_questions(message_id))
 
-    def _missing_questions(self, message_id: str) -> list[str]:
+    def reload_learned(self) -> None:
+        """Relit les versions apprises (après l'adoption d'une proposition de Claude)."""
+        self.learned = Learned.load(self.db, self.base_config)
+        self.config = self.learned.effective_config(self.base_config)
+        self.fingerprints = QuestionFingerprints(
+            stored_fingerprints(self.config, self.client.model), self.config, self.learned
+        )
+
+    def _missing_questions(self, message_id: str, sender: Sender | None = None) -> list[str]:
+        """Questions à poser : absentes, ou posées avec une autre description ou une autre note
+        d'expéditeur."""
         answers = self.db.answers(message_id)
+        if sender is None:
+            sender = self.db.get_sender(message_id)
+        expected = self.fingerprints.for_sender(sender)
         return [
             question
-            for question, fingerprint in self.fingerprints.items()
+            for question, fingerprint in expected.items()
             if question not in answers or answers[question].fingerprint != fingerprint
         ]
 
@@ -270,7 +327,51 @@ class Classifier:
         own = self.addresses.is_user(headers.get("From"))
         with self.db.transaction():
             self.db.set_from_user(message_id, own)
+            self._record_sender(message_id, headers.get("From"))
         return own
+
+    def _parse_sender(self, from_header: str | None) -> Sender:
+        return parse_from(from_header, frozenset(self.config.learning.consumer_domains))
+
+    def _record_sender(self, message_id: str, from_header: str | None) -> None:
+        """Expéditeur nettoyé (spec v2), lu dans l'en-tête `From` déjà en main. À appeler dans
+        une transaction, après l'enregistrement du mail."""
+        self.db.set_sender(message_id, self._parse_sender(from_header))
+
+    def catch_up_senders(self, progress: Callable[[], None] | None = None) -> int:
+        """Rattrapage unique (plan J3, 3.1.3) : l'expéditeur des mails déjà traités est relu
+        dans Gmail, en-tête `From` seulement, sans Jev. Chaque mail est enregistré à part : un
+        passage interrompu reprend au suivant là où il s'est arrêté. Le passage à blanc et
+        `eval` le font aussi : sans expéditeur, rien ne s'apprend. Renvoie le nombre de mails
+        relus."""
+        pending = self.db.messages_without_sender()
+        if not pending:
+            return 0
+        started = time.monotonic()
+        count = 0
+        log.info("Rattrapage des expéditeurs : %d mail(s) à relire.", len(pending))
+        for message_id in pending:
+            try:
+                headers = self.box.get_headers(message_id, ["From"])
+                from_header = headers.get("From")
+            except GmailNotFoundError:
+                from_header = None  # mail supprimé : expéditeur inconnu, on ne réessaie pas
+            with self.db.transaction():
+                self._record_sender(message_id, from_header)
+            count += 1
+            if progress is not None:
+                progress()
+        seconds = time.monotonic() - started
+        missing = self.db.messages_without_types_profile()
+        log.info(
+            "Rattrapage des expéditeurs terminé : %d mail(s) en %.0f s ; %d mail(s) sans profil"
+            " de types.",
+            count,
+            seconds,
+            len(missing),
+        )
+        self.knowledge = Knowledge.build(LearningData.load(self.db), self.config, self.fingerprints)
+        return count
 
     def _state(self, message: GmailMessage, thread: ThreadInfo) -> dict[str, Any]:
         return summarize(
@@ -306,25 +407,41 @@ class Classifier:
                 with self.db.transaction():
                     self.db.add_message(message_id, thread_id, message.internal_date)
                     self.db.set_from_user(message_id, True)
+                    self._record_sender(message_id, message.headers.get("From"))
                 classified.own = True
                 return classified
             state = self._state(message, self._thread(thread_id))
-            result = ask(self.client, self.config, state, missing)
+            sender = self._parse_sender(message.headers.get("From"))
+            notes = self.learned.notes_for(sender)
+            expected = self.fingerprints.for_notes(notes)
+            if not force:
+                # L'expéditeur lu dans le mail fait foi (une note peut ne viser que lui).
+                missing = self._missing_questions(message_id, sender)
+            result = ask(self.client, self.config, state, missing, notes)
             with self.db.transaction():
                 self.db.add_message(message_id, thread_id, message.internal_date)
                 self.db.set_from_user(message_id, False)
+                self._record_sender(message_id, message.headers.get("From"))
                 for question, probabilities in result.probabilities.items():
-                    self.db.save_answer(
-                        message_id, question, self.fingerprints[question], probabilities
-                    )
-                self._spend(result.input_tokens, kind)
-            classified.calls += 1
-            classified.input_tokens += result.input_tokens
+                    self.db.save_answer(message_id, question, expected[question], probabilities)
+                if missing:
+                    self._spend(result.input_tokens, kind)
+            if missing:
+                classified.calls += 1
+                classified.input_tokens += result.input_tokens
 
         answers = self.db.answers(message_id)
         probabilities = {q: answers[q].probabilities for q in self.fingerprints}
+        classified.adjustments = self.knowledge.adjustments(
+            message_id,
+            self.db.get_sender(message_id),
+            probabilities,
+            answers[TYPE_QUESTION].fingerprint if TYPE_QUESTION in answers else None,
+        )
 
-        request = secondary_request(self.config, probabilities[TYPE_QUESTION])
+        request = secondary_request(
+            self.config, probabilities[TYPE_QUESTION], classified.adjustments
+        )
         if request is not None:
             cached = answers.get(SECONDARY_TYPE_QUESTION)
             if cached is None or set(cached.probabilities) != set(request.options):
@@ -332,12 +449,13 @@ class Classifier:
                     classified.message = self.box.get_message(message_id)
                 if state is None:
                     state = self._state(classified.message, self._thread(thread_id))
-                second = ask_secondary(self.client, self.config, state, request)
+                notes = self.learned.notes_for(self.db.get_sender(message_id))
+                second = ask_secondary(self.client, self.config, state, request, notes)
                 with self.db.transaction():
                     self.db.save_answer(
                         message_id,
                         SECONDARY_TYPE_QUESTION,
-                        self.fingerprints[TYPE_QUESTION],
+                        self.fingerprints.for_notes(notes)[TYPE_QUESTION],
                         second.probabilities[SECONDARY_TYPE_QUESTION],
                     )
                     self._spend(second.input_tokens, kind)
@@ -357,23 +475,33 @@ class Classifier:
         thread_id: str,
         locks: Mapping[str, bool] | None = None,
         internal_date: int | None = None,
+        adjustments: Adjustments = NO_ADJUSTMENTS,
     ) -> Decision:
         """Applique les règles. Le fil n'est lu (« déjà répondu ») que si ✉️ To Reply est en
         jeu (posé ou en doute, sans verrou) et qu'Alexis a écrit dans ce fil : To Reply n'est
         pas posé s'il a répondu après ce mail."""
         answers = to_jev_answers(probabilities)
         locks = dict(locks or {})
-        decision = decide(self.config, answers, locks=locks)
+        decision = decide(self.config, answers, locks=locks, adjustments=adjustments)
         reply = self.config.by_id.get(REPLY_LABEL_ID)
         if (
             reply is not None
             and reply.enabled
             and REPLY_LABEL_ID not in locks
             and REPLY_LABEL_ID in probabilities
-            and probabilities[REPLY_LABEL_ID]["yes"] >= self.config.settings.doubt_min
+            and (
+                probabilities[REPLY_LABEL_ID]["yes"]
+                >= min(
+                    self.config.settings.doubt_min,
+                    adjustments.thresholds.get(REPLY_LABEL_ID, 1.0),
+                )
+                or adjustments.yes_no.get(REPLY_LABEL_ID, False)
+            )
             and self._replied_after(thread_id, internal_date)
         ):
-            decision = decide(self.config, answers, user_replied_last=True, locks=locks)
+            decision = decide(
+                self.config, answers, user_replied_last=True, locks=locks, adjustments=adjustments
+            )
         return decision
 
 
@@ -419,8 +547,24 @@ class DryRun(Classifier):
             if classified.message is not None
             else (record.internal_date if record is not None else None)
         )
-        decision = self._decide(probabilities, thread_id, internal_date=internal_date)
+        locks = self.db.locks(message_id) if record is not None else {}
+        adjustments = classified.adjustments
+        decision = self._decide(probabilities, thread_id, locks, internal_date, adjustments)
         self._tally(decision, called_jev=bool(classified.calls))
+        learned_added: frozenset[str] = frozenset()
+        learned_removed: frozenset[str] = frozenset()
+        if not adjustments.empty:
+            # Ce que l'apprentissage change, par rapport aux seuils par défaut.
+            try:
+                default = self._decide(probabilities, thread_id, locks, internal_date)
+            except EngineError:
+                default = None
+            if default is not None and default.labels != decision.labels:
+                learned_added = frozenset(decision.labels - default.labels)
+                learned_removed = frozenset(default.labels - decision.labels)
+                self.report.learned_mails += 1
+                self.report.learned.update(f"+{i}" for i in learned_added)
+                self.report.learned.update(f"-{i}" for i in learned_removed)
         headers = (
             classified.message.headers
             if classified.message is not None
@@ -434,6 +578,8 @@ class DryRun(Classifier):
                 subject=str(headers.get("Subject") or ""),
                 decision=decision,
                 probabilities=probabilities,
+                learned_added=learned_added,
+                learned_removed=learned_removed,
             )
         )
 
@@ -457,6 +603,7 @@ class DryRun(Classifier):
         messages: Iterable[tuple[str, str]],
         progress: Callable[[], None] | None = None,
     ) -> DryRunReport:
+        self.catch_up_senders()
         consecutive = 0
         for message_id, thread_id in messages:
             try:
@@ -480,6 +627,18 @@ class DryRun(Classifier):
         write_rows_csv(self.config, self.rows, path)
 
 
+def learned_cell(row: Row, names: Callable[[Iterable[str]], str]) -> str:
+    """Colonne « learned » : seulement pour les mails dont l'apprentissage change les labels,
+    avec ce qu'il change puis pourquoi (« +🩺 Health : seuil health 0.51 (ameli.fr) »)."""
+    if not (row.learned_added or row.learned_removed):
+        return ""
+    change = " ".join(
+        [f"+{names([i])}" for i in sorted(row.learned_added)]
+        + [f"-{names([i])}" for i in sorted(row.learned_removed)]
+    )
+    return f"{change} : {' | '.join(row.decision.learned)}"
+
+
 def write_rows_csv(
     config: Config, rows: Iterable[Row], path: Path, *, changes: bool = False
 ) -> None:
@@ -496,7 +655,7 @@ def write_rows_csv(
     if changes:
         columns += ["added", "removed"]
     columns += (
-        ["review_reasons", "to_review"]
+        ["review_reasons", "to_review", "learned"]
         + [f"type:{o}" for o in type_options]
         + ["secondary"]
         + yes_no
@@ -513,6 +672,7 @@ def write_rows_csv(
             values += [
                 " | ".join(row.decision.review_reasons),
                 "yes" if row.in_review else "no",
+                learned_cell(row, names),
                 *(f"{primary.get(o, 0):.3f}" for o in type_options),
                 " ".join(f"{k}={v:.2f}" for k, v in (secondary or {}).items()),
                 *(f"{row.probabilities[q]['yes']:.3f}" for q in yes_no),
@@ -525,6 +685,10 @@ def write_rows_csv(
 
 @dataclass
 class RunReport:
+    upgrade: list[str] = field(default_factory=list)
+    """Ce que la comparaison de `labels.yaml` au démarrage a gardé, abandonné ou archivé."""
+    dossiers: DossierEvents | None = None
+    """Dossiers Claude pendant ce passage (spec v2)."""
     listed: int = 0
     """Mails dans le périmètre du passage."""
     total: int = 0
@@ -554,10 +718,31 @@ class RunReport:
     """✉️ To Reply retirés parce qu'Alexis a répondu (par lui ou par le programme)."""
     reconciled: int = 0
     """Mails dont une intention d'un passage interrompu a été remise d'accord (correction 1)."""
+    senders_caught_up: int = 0
+    """Mails déjà traités dont l'expéditeur a été relu (rattrapage, plan J3 3.1.3)."""
     reposted: Counter[str] = field(default_factory=Counter)
     """Labels supprimés dans Gmail, reposés sur leurs mails (correction 2)."""
     trashed: int | None = None
     """Mails passés dans la corbeille depuis le passage précédent (None : première photo)."""
+    deletions: int = 0
+    """Mises à la corbeille comptées comme acceptations de 🗑️ Deletable (spec v2)."""
+    deletions_ignored: Counter[str] = field(default_factory=Counter)
+    """Mises à la corbeille ignorées, par raison : `not_processed` (jamais traité), `own`,
+    `old` (reçu il y a trop longtemps), `protected`, `already`, `cap` (grand ménage)."""
+    restored: int = 0
+    """Mails sortis de la corbeille : leur correction « corbeille » est annulée."""
+    vanished: int = 0
+    """Mails supprimés définitivement sans passer par la corbeille (rien n'est appris)."""
+    quarantined: dict[str, int] = field(default_factory=dict)
+    """Corrections mises en quarantaine pendant ce passage, par label (v2.1, correction 10)."""
+    corrections_deleted: int = 0
+    """Corrections supprimées pour libérer de la place (v2.1, correction 6)."""
+    learned_changes: list[ThresholdChange] = field(default_factory=list)
+    """Seuils appris créés, modifiés ou retirés pendant ce passage."""
+    learned_mails: Counter[str] = field(default_factory=Counter)
+    """Mails dont les labels changent, par seuil appris modifié (« label|expéditeur »)."""
+    learned_total: int = 0
+    """Seuils appris en vigueur à la fin du passage."""
     deferred: Counter[str] = field(default_factory=Counter)
     """Mails laissés pour plus tard, par raison : `per_pass` (plafond du passage), `budget`
     (travail de fond, budget du mois atteint), `hard_cap` (nouveaux mails, plafond de
@@ -594,8 +779,20 @@ class RunReport:
             "cancelled": len(self.cancelled),
             "answered": self.answered,
             "reconciled": self.reconciled,
+            "senders_caught_up": self.senders_caught_up,
             "reposted": dict(self.reposted),
             "trashed": self.trashed,
+            "deletions": self.deletions,
+            "deletions_ignored": dict(self.deletions_ignored),
+            "restored": self.restored,
+            "vanished": self.vanished,
+            "quarantined": dict(self.quarantined),
+            "corrections_deleted": self.corrections_deleted,
+            "learned": {
+                "total": self.learned_total,
+                "changed": len(self.learned_changes),
+                "mails": sum(self.learned_mails.values()),
+            },
             "deferred": dict(self.deferred),
             "jev_mails": self.jev_mails,
             "jev_failures": self.jev_failures,
@@ -633,8 +830,19 @@ class _Gestures:
 class Runner(Classifier):
     """Vrai passage : pose et retire les labels dans Gmail."""
 
-    def __init__(self, *args: Any, force: bool = False, keep_rows: bool = False, **kwargs: Any):
+    def __init__(
+        self,
+        *args: Any,
+        force: bool = False,
+        keep_rows: bool = False,
+        claude: ClaudeClient | None = None,
+        dossiers: bool = True,
+        **kwargs: Any,
+    ):
         super().__init__(*args, **kwargs)
+        self.claude = claude
+        self.dossiers_enabled = dossiers
+        """Client Claude des dossiers (spec v2) ; None : pas d'appel, les dossiers attendent."""
         self.force = force
         """`resort --all` : repose toutes les questions, même celles déjà à jour."""
         self.keep_rows = keep_rows
@@ -646,6 +854,21 @@ class Runner(Classifier):
         self._jev_down = False
         self._month = month_key(_now())
         self._spend_now = self.db.month_spend(self._month)
+        self._full_scope = False
+        """La photo couvre toute la boîte (requête par défaut, sans limite)."""
+        self._vanished_now: set[str] | None = None
+        self._final: dict[str, set[str]] = {}
+        """Labels présents après le passage, par mail classé (bilan)."""
+        self._doubts: dict[str, list[str]] = {}
+        self._changed: set[str] = set()
+        self._changed_labels: dict[str, set[str]] = {}
+        self._deferred_ids: set[str] = set()
+        self._pass_corrections: list[tuple[int, str, str]] = []
+        """Corrections Gmail repérées pendant ce passage : (identifiant, label, mail)."""
+        self._touched: set[str] = set()
+        """Mails dont une correction a été ajoutée ou annulée pendant ce passage."""
+        self._reapplying = False
+        """Application de ce qui vient d'être appris, en fin de passage : jamais forcée."""
 
     # --------------------------------------------------------------- préparation
 
@@ -658,6 +881,11 @@ class Runner(Classifier):
         """Synchronise les labels, prend la photo de Gmail et remet d'accord les intentions
         d'un passage interrompu. Toutes les listes sont lues avant de rien conclure : si
         l'une échoue, l'erreur remonte et le passage s'arrête sans rien écrire."""
+        # Nouvelle version de labels.yaml ou du programme : rien d'appris ne se perd (3.6.1).
+        with self.db.transaction():
+            self.report.upgrade = reconcile(self.db, self.base_config, self.client.model)
+        if self.report.upgrade:
+            self.reload_learned()
         sync = sync_labels(self.box, self.db, self.config)
         self.report.sync = sync
         self.gmail_ids = dict(sync.gmail_ids)
@@ -687,9 +915,299 @@ class Runner(Classifier):
         previous = self.db.trash_photo()
         self.report.trashed = None if previous is None else len(trash - previous)
         self.report.listed = len(messages)
+        self._full_scope = limit is None and query in (None, DEFAULT_QUERY)
+        if self._full_scope:
+            spam = {
+                message_id
+                for message_id, _ in self.box.list_messages(
+                    "in:spam", None, include_spam_trash=True
+                )
+            }
+            self._vanished_now = self.db.known_message_ids() - in_scope - trash - spam
 
         self._reconcile(in_scope)
+        self.report.senders_caught_up = self.catch_up_senders()
+        self._learn_from_trash(previous, in_scope)
+        self._free_space()
+        self._relearn()
         return messages
+
+    # ------------------------------------------------------------ corbeille (spec v2)
+
+    def _learn_from_trash(self, previous: set[str] | None, in_scope: set[str]) -> None:
+        """Mises à la corbeille et restaurations depuis le passage précédent (spec v2,
+        « Suppressions et 🗑️ Deletable »). Une mise à la corbeille compte comme une acceptation
+        de Deletable, avec la note de Jev, pour un mail déjà traité, reçu depuis moins de
+        `learning.deletion_max_age_days`, non protégé ; au-delà de `learning.deletions_per_pass`
+        dans un passage, les suivantes sont ignorées. Une restauration annule la correction."""
+        deletable = self.config.by_id.get(DELETABLE_LABEL_ID)
+        if previous is None or deletable is None or not deletable.enabled:
+            return
+        report = self.report
+        for message_id in sorted(previous - self.trash):
+            correction_id = self.db.active_trash_correction(message_id)
+            if correction_id is None:
+                continue
+            if message_id not in in_scope:
+                try:
+                    labels = self.box.get_label_ids(message_id)
+                except GmailNotFoundError:
+                    continue  # supprimé pour de bon : la correction reste
+                if labels & {"TRASH", "SPAM"}:
+                    continue
+            with self.db.transaction():
+                self.db.cancel_correction(correction_id)
+            self._touched.add(message_id)
+            report.restored += 1
+            log.info("Mail %s sorti de la corbeille : suppression annulée.", message_id)
+
+        records = self.db.messages()
+        new = sorted(
+            self.trash - previous,
+            key=lambda m: (-(records[m].internal_date or 0) if m in records else 0, m),
+        )
+        learning = self.config.learning
+        for position, message_id in enumerate(new):
+            reason = self._deletion_ignored(message_id, records.get(message_id))
+            if reason is None and position >= learning.deletions_per_pass:
+                reason = "cap"
+            if reason is not None:
+                report.deletions_ignored[reason] += 1
+                continue
+            record = records[message_id]
+            answers = self.db.answers(message_id)
+            answer = answers.get(DELETABLE_LABEL_ID)
+            try:
+                message = self.box.get_message(message_id)
+                clean_text = json.dumps(
+                    self._state(message, self._thread(record.thread_id)), ensure_ascii=False
+                )
+            except GmailNotFoundError:
+                clean_text = None
+            with self.db.transaction():
+                self.db.record_correction(
+                    message_id,
+                    DELETABLE_LABEL_ID,
+                    "added",
+                    probability=answer.probabilities.get("yes") if answer else None,
+                    question_fingerprint=answer.fingerprint if answer else None,
+                    source="trash",
+                    types_fingerprint=answers[TYPE_QUESTION].fingerprint
+                    if TYPE_QUESTION in answers
+                    else None,
+                    clean_text=clean_text,
+                    types_profile={
+                        q: answers[q].probabilities
+                        for q in (TYPE_QUESTION, SECONDARY_TYPE_QUESTION)
+                        if q in answers
+                    },
+                )
+            self._touched.add(message_id)
+            report.deletions += 1
+        if new:
+            ignored = ", ".join(f"{n} {r}" for r, n in sorted(report.deletions_ignored.items()))
+            log.info(
+                "Corbeille : %d suppression(s) apprise(s) pour 🗑️ Deletable%s.",
+                report.deletions,
+                f", ignorées : {ignored}" if ignored else "",
+            )
+        if report.deletions_ignored["cap"]:
+            log.warning(
+                "Grand ménage : %d suppression(s) au-delà de %d ignorée(s) pour l'apprentissage.",
+                report.deletions_ignored["cap"],
+                learning.deletions_per_pass,
+            )
+
+    def _deletion_ignored(self, message_id: str, record: MessageRecord | None) -> str | None:
+        """Raison de ne pas apprendre d'une mise à la corbeille, ou None."""
+        if record is None or record.status != "done":
+            return "not_processed"  # avant le premier traitement, rien ne compte
+        if record.from_user:
+            return "own"
+        max_age = self.config.learning.deletion_max_age_days * 86_400_000
+        if record.internal_date is None or _now() * 1000 - record.internal_date > max_age:
+            return "old"
+        labels = self.db.applied_labels(message_id)
+        for label_id, present in self.db.locks(message_id).items():
+            if present:
+                labels.add(label_id)
+            else:
+                labels.discard(label_id)
+        for label_id in labels:
+            label = self.config.by_id.get(label_id)
+            if label is not None and DELETABLE_LABEL_ID in label.protects_from:
+                return "protected"
+        if self.db.active_trash_correction(message_id) is not None:
+            return "already"
+        return None
+
+    # ------------------------------------------------------------ apprentissage
+
+    def _free_space(self) -> None:
+        """Au-delà de `limits.corrections_max_mb` (v2.1, correction 6), les corrections les plus
+        anciennes qui ne servent plus sont supprimées ; si toutes servent, les plus anciennes
+        partent quand même. Le verrou du mail reste."""
+        limit = int(self.config.limits.corrections_max_mb * 1024 * 1024)
+        size = self.db.corrections_size()
+        if size <= limit:
+            return
+        data = LearningData.load(self.db)
+        deleted: set[int] = set()
+        candidates = self.db.corrections_with_text()
+
+        def drop(correction_id: int, forced: bool) -> None:
+            with self.db.transaction():
+                self.db.delete_correction(correction_id)
+            deleted.add(correction_id)
+            self.report.corrections_deleted += 1
+            if forced:
+                log.warning(
+                    "Place des corrections : correction %d supprimée alors qu'elle servait encore"
+                    " (toutes servent).",
+                    correction_id,
+                )
+
+        for correction_id, octets in candidates:
+            if size <= limit:
+                break
+            kept = LearningData(
+                rows=[r for r in data.rows if r.id not in deleted],
+                answers=data.answers,
+                final_labels=data.final_labels,
+                ignored=data.ignored,
+            )
+            if Knowledge.build(kept, self.config, self.fingerprints).serves(correction_id):
+                continue
+            drop(correction_id, forced=False)
+            size -= octets
+        for correction_id, octets in candidates:
+            if size <= limit:
+                break
+            if correction_id not in deleted:
+                drop(correction_id, forced=True)
+                size -= octets
+        log.info(
+            "Place des corrections : %d correction(s) supprimée(s), %.1f Mo restants.",
+            self.report.corrections_deleted,
+            size / 1024 / 1024,
+        )
+
+    def _relearn(self) -> set[str]:
+        """Recalcule ce qui est appris (seuils, mails corrigés de référence, paires) à partir
+        des corrections et des notes actuelles, enregistre ce qui change et l'écrit dans le
+        journal. Renvoie les expéditeurs (au sens large) touchés, « * » pour tous."""
+        data = LearningData.load(self.db)
+        self._refresh_notes(data)
+        knowledge = Knowledge.build(data, self.config, self.fingerprints)
+        consumer = self.config.learning.consumer_domains
+        changes = threshold_changes(self.db.learned_thresholds(), knowledge.entries, consumer)
+        old_pairs = self.db.pair_exceptions()
+        with self.db.transaction():
+            self.db.replace_learned_thresholds(e.as_row() for e in knowledge.entries)
+            self.db.replace_pair_exceptions(knowledge.pair_exceptions)
+        affected = {c.domain for c in changes}
+        for a, b, sender in sorted(knowledge.pair_exceptions ^ old_pairs):
+            allowed = (a, b, sender) in knowledge.pair_exceptions
+            where = "partout" if sender == "*" else f"pour {sender}"
+            log.info(
+                "Paire %s + %s %s %s.",
+                a,
+                b,
+                "autorisée" if allowed else "de nouveau interdite",
+                where,
+            )
+            affected.add(sender)
+        for (a, b), count in sorted(knowledge.pair_senders.items()):
+            if 2 <= count < 5 and any(
+                p[:2] == (a, b) for p in knowledge.pair_exceptions ^ old_pairs
+            ):
+                log.info(
+                    "Paire %s + %s autorisée chez %d expéditeurs : règle inchangée.", a, b, count
+                )
+        for change in changes:
+            log.info("Seuil appris %s", describe_change(change))
+        self.report.learned_changes.extend(changes)
+        self.report.learned_total = len(knowledge.entries)
+        self.knowledge = knowledge
+        return affected
+
+    def _refresh_notes(self, data: LearningData) -> None:
+        """Note actuelle de chaque correction, gardée en base : elle sert quand le mail aura
+        disparu (spec v2, « deux notes de Jev »)."""
+        updates = []
+        for row in data.rows:
+            label = self.config.by_id.get(row.label_id)
+            answers = data.answers.get(row.message_id)
+            if label is None or not answers:
+                continue
+            note = current_note(row, label, answers)
+            profile = {
+                q: answers[q].probabilities
+                for q in (TYPE_QUESTION, SECONDARY_TYPE_QUESTION)
+                if q in answers
+            }
+            if (
+                note.probability != row.current_probability
+                or note.fingerprint != row.current_fingerprint
+                or note.types_fingerprint != row.types_fingerprint
+                or (profile or None) != row.types_profile
+            ):
+                updates.append((row.id, note, profile))
+        if not updates:
+            return
+        with self.db.transaction():
+            for correction_id, note, profile in updates:
+                self.db.update_correction_note(
+                    correction_id,
+                    probability=note.probability,
+                    fingerprint=note.fingerprint,
+                    types_profile=profile,
+                    types_fingerprint=note.types_fingerprint,
+                )
+
+    def _after_corrections(self, messages: Sequence[tuple[str, str]]) -> None:
+        """Fin du passage : quarantaine des corrections en masse, puis recalcul de ce qui est
+        appris et application, dans ce même passage, aux mails des expéditeurs touchés (sans
+        Jev : les notes sont en base)."""
+        threshold = self.config.learning.mass_correction_threshold
+        by_label: dict[str, list[int]] = {}
+        for correction_id, label_id, _ in self._pass_corrections:
+            by_label.setdefault(label_id, []).append(correction_id)
+        for label_id, ids in sorted(by_label.items()):
+            if len(ids) > threshold:
+                with self.db.transaction():
+                    self.db.quarantine(ids)
+                self.report.quarantined[label_id] = len(ids)
+                log.warning(
+                    "Quarantaine : %d corrections sur %s en un passage (plus de %d) : gardées et"
+                    " verrouillées, sans effet sur l'apprentissage. `mailsort corrections"
+                    " release` les libère si c'étaient de vraies corrections.",
+                    len(ids),
+                    label_id,
+                    threshold,
+                )
+        affected = self._relearn()
+        senders = self.db.senders()
+        consumer = self.config.learning.consumer_domains
+        affected |= {domain_key(senders.get(m), consumer) for m in self._touched}
+        affected.discard("")
+        if not affected:
+            return
+        everyone = "*" in affected
+        items = [
+            (message_id, thread_id)
+            for message_id, thread_id in messages
+            if message_id not in self._deferred_ids
+            and (everyone or domain_key(senders.get(message_id), consumer) in affected)
+        ]
+        if items:
+            self._reapplying = True
+            try:
+                self._loop(items, None)
+            finally:
+                self._reapplying = False
+
+    # ------------------------------------------------------------ labels
 
     @property
     def _evaluated(self) -> set[str]:
@@ -776,17 +1294,45 @@ class Runner(Classifier):
         messages: Iterable[tuple[str, str]],
         progress: Callable[[], None] | None = None,
     ) -> RunReport:
+        messages = list(messages)
+        records = self.db.messages()
+        corrected = {row.message_id for row in self.db.learning_rows()}
+        # Les nouveaux mails d'abord : ils passent avant le travail de fond (plafonds). Puis,
+        # pour une renotation étalée, les mails corrigés : les seuils appris sont recalculés
+        # tout de suite sur des notes cohérentes (spec v2).
+        ordered = sorted(
+            messages,
+            key=lambda item: (
+                item[0] in records and records[item[0]].status == "done",
+                item[0] not in corrected,
+            ),
+        )
+        self._loop(ordered, progress)
+        if self.report.stopped is None:
+            self._after_corrections(messages)
+        if self.report.stopped is None and self.dossiers_enabled:
+            self._dossiers(messages)
+        if self.report.stopped is None:
+            # Photo de la base pour le passage suivant (la corbeille ; les labels posés et
+            # les verrous sont déjà enregistrés mail par mail).
+            with self.db.transaction():
+                self.db.save_trash_photo(self.trash)
+                self._note_vanished()
+        self._tally()
+        self.report.spend = self.db.month_spend(self._month)
+        for reason, count in sorted(self.report.deferred.items()):
+            log.warning("%d mail(s) laissé(s) pour plus tard (%s)", count, reason)
+        self._log_learned_mails()
+        return self.report
+
+    def _loop(self, items: Sequence[tuple[str, str]], progress: Callable[[], None] | None) -> None:
+        """Traite chaque mail ; s'arrête (`report.stopped`) si Gmail ou Jev semblent en panne."""
         records = self.db.messages()
         applied = self.db.all_applied_labels()
         locks = self.db.all_locks()
-        # Les nouveaux mails d'abord : ils passent avant le travail de fond (plafonds).
-        messages = sorted(
-            messages,
-            key=lambda item: item[0] in records and records[item[0]].status == "done",
-        )
         consecutive = 0
         jev_consecutive = 0
-        for message_id, thread_id in messages:
+        for message_id, thread_id in items:
             calls_before = self.report.jev_calls
             try:
                 self._process(
@@ -841,19 +1387,101 @@ class Runner(Classifier):
                     break
             if progress:
                 progress()
-        if self.report.stopped is None:
-            # Photo de la base pour le passage suivant (la corbeille ; les labels posés et
-            # les verrous sont déjà enregistrés mail par mail).
-            with self.db.transaction():
-                self.db.save_trash_photo(self.trash)
-        self.report.spend = self.db.month_spend(self._month)
-        for reason, count in sorted(self.report.deferred.items()):
-            log.warning("%d mail(s) laissé(s) pour plus tard (%s)", count, reason)
-        return self.report
+
+    def _tally(self) -> None:
+        """Bilan des labels, à partir de l'état final de chaque mail classé."""
+        report = self.report
+        report.total = len(self._final)
+        report.label_counts = Counter()
+        report.no_label = report.review_only = 0
+        report.doubts = Counter()
+        for message_id, desired in self._final.items():
+            report.label_counts.update(desired)
+            if not desired:
+                report.no_label += 1
+            elif desired == {REVIEW_LABEL_ID}:
+                report.review_only += 1
+            report.doubts.update(self._doubts.get(message_id, []))
+        report.changed = len(self._changed)
+
+    def _note_vanished(self) -> None:
+        """Mails supprimés définitivement sans passer par la corbeille (spec v2) : notés dans
+        le journal une seule fois, sans plus. À appeler dans une transaction."""
+        if self._vanished_now is None:
+            return
+        known = set(json.loads(self.db.get_state(VANISHED_STATE) or "[]"))
+        new = self._vanished_now - known
+        if new:
+            self.report.vanished = len(new)
+            log.info(
+                "%d mail(s) supprimé(s) définitivement sans passer par la corbeille : rien n'est"
+                " appris, leurs corrections restent.",
+                len(new),
+            )
+        self.db.set_state(VANISHED_STATE, json.dumps(sorted(self._vanished_now)))
+
+    def _log_learned_mails(self) -> None:
+        """Nombre de mails dont les labels changent, pour chaque seuil appris modifié."""
+        if not self.report.learned_changes:
+            return
+        senders = self.db.senders()
+        consumer = self.config.learning.consumer_domains
+        for change in self.report.learned_changes:
+            count = sum(
+                1
+                for message_id, labels in self._changed_labels.items()
+                if change.label_id in labels
+                and domain_key(senders.get(message_id), consumer) == change.domain
+            )
+            key = f"{change.label_id}|{change.sender}"
+            self.report.learned_mails[key] = count
+            log.info(
+                "Seuil appris %s · %s : %d mail(s) dont les labels changent.",
+                change.label_id,
+                change.sender,
+                count,
+            )
+
+    # ------------------------------------------------------------ dossiers Claude (v2)
+
+    def _dossiers(self, messages: Sequence[tuple[str, str]]) -> None:
+        """Dossiers Claude (plan J3, 3.5) : détection, appel, vérification, décision. Une
+        proposition adoptée est appliquée dans ce même passage, sans Jev."""
+        events = DossierWork(self, self.claude).run()
+        self.report.dossiers = events
+        if not events.applied:
+            return
+        self._relearn()
+        items = [item for item in messages if item[0] not in self._deferred_ids]
+        self._reapplying = True
+        try:
+            self._loop(items, None)
+        finally:
+            self._reapplying = False
+
+    def can_ask_jev(self) -> bool:
+        """Travail de fond (vérification d'un dossier) : Jev joignable, plafond du passage et
+        budget du mois non atteints."""
+        limits = self.config.limits
+        return (
+            not self._jev_down
+            and self.report.jev_mails < limits.jev_mails_per_pass
+            and not self._spend_now.budget_reached(limits)
+        )
+
+    def count_jev_mail(self) -> None:
+        self.report.jev_mails += 1
+        self._spend_now = self.db.month_spend(self._month)
+
+    def note_jev_failure(self, exc: Exception) -> None:
+        self.report.jev_failures += 1
+        self.report.errors.append(("(vérification)", str(exc)))
+        self._jev_down = True
 
     def _jev_gate(self, message_id: str, new: bool) -> str | None:
         """Raison de ne pas envoyer ce mail à Jev maintenant, ou None s'il peut l'être."""
-        if not (self.force or self._missing_questions(message_id)):
+        force = self.force and not self._reapplying
+        if not (force or self._missing_questions(message_id)):
             return None  # réponses déjà à jour : pas d'appel à Jev
         if self._jev_down:
             return "jev_down"
@@ -918,6 +1546,13 @@ class Runner(Classifier):
                 if not first_time:
                     result.corrections.append((label_id, "added"))
                 # Avant le premier traitement : gardé et verrouillé, mais pas appris (spec v2).
+        if (REVIEW_LABEL_ID, "removed") in result.corrections and any(
+            action == "added" and label_id != REVIEW_LABEL_ID
+            for label_id, action in result.corrections
+        ):
+            # Label ajouté à un mail en 🤔 To Review, To Review retiré du même geste : « c'est
+            # ça », pas « vu, aucun label » (v2.1, correction 11). Le verrou reste.
+            result.corrections.remove((REVIEW_LABEL_ID, "removed"))
         return result
 
     def _process(
@@ -942,7 +1577,9 @@ class Runner(Classifier):
         first_time = record is None or record.status != "done"
         reason = self._jev_gate(message_id, new=first_time)
         if reason is not None:
-            report.deferred[reason] += 1
+            if message_id not in self._deferred_ids:
+                report.deferred[reason] += 1
+                self._deferred_ids.add(message_id)
             return
 
         # 1. Gestes d'Alexis : écart entre la photo de Gmail et celle de la base.
@@ -951,7 +1588,10 @@ class Runner(Classifier):
 
         # 2. Réponses de Jev, puis règles.
         classified = self._classify(
-            message_id, thread_id, force=self.force, kind="new" if first_time else "background"
+            message_id,
+            thread_id,
+            force=self.force and not self._reapplying,
+            kind="new" if first_time else "background",
         )
         if classified is not None and classified.calls:
             report.jev_mails += 1
@@ -968,7 +1608,9 @@ class Runner(Classifier):
             else (record.internal_date if record is not None else None)
         )
         probabilities = classified.probabilities
-        decision = self._decide(probabilities, thread_id, gestures.locks, internal_date)
+        decision = self._decide(
+            probabilities, thread_id, gestures.locks, internal_date, classified.adjustments
+        )
 
         # 3. Écart à combler dans Gmail.
         desired = set(decision.labels) & tracked
@@ -1008,17 +1650,26 @@ class Runner(Classifier):
                     self.db.delete_lock(message_id, label_id)
                 elif locks.get(label_id) != gestures.locks[label_id]:
                     self.db.set_lock(message_id, label_id, gestures.locks[label_id])
+            profile = {
+                q: probabilities[q]
+                for q in (TYPE_QUESTION, SECONDARY_TYPE_QUESTION)
+                if q in probabilities
+            }
             for label_id, action in gestures.corrections:
-                self.db.record_correction(
+                correction_id = self.db.record_correction(
                     message_id,
                     label_id,
                     action,  # type: ignore[arg-type]
                     probability=self._probability(probabilities, label_id),
-                    question_fingerprint=self._question_fingerprint(label_id),
+                    question_fingerprint=self._question_fingerprint(label_id, message_id),
                     rule=rules_before.get(label_id),  # type: ignore[arg-type]
-                    types_fingerprint=self.fingerprints.get(TYPE_QUESTION),
+                    types_fingerprint=self.fingerprints.for_sender(
+                        self.db.get_sender(message_id)
+                    ).get(TYPE_QUESTION),
                     clean_text=clean_text,
+                    types_profile=profile,
                 )
+                self._pass_corrections.append((correction_id, label_id, message_id))
             for _, correction_id in gestures.cancelled:
                 self.db.cancel_correction(correction_id)
             self.db.save_decision(
@@ -1039,25 +1690,57 @@ class Runner(Classifier):
             )
             with self.db.transaction():
                 self.db.confirm_intents(message_id)
+        # La photo suit ce que le programme vient d'écrire (application des seuils appris en
+        # fin de passage : rien n'y est pris pour un geste d'Alexis).
+        self.present[message_id] = (self.present.get(message_id, set()) - remove) | add
+        if gestures.corrections or gestures.cancelled:
+            self._touched.add(message_id)
 
         # 4. Bilan et journal (identifiants seulement, jamais le contenu du mail).
-        report.total += 1
         if first_time:
             report.new += 1
         if classified.calls:
             report.asked += 1
             report.jev_calls += classified.calls
             report.input_tokens += classified.input_tokens
-        report.label_counts.update(desired)
-        if not desired:
-            report.no_label += 1
-        elif desired == {REVIEW_LABEL_ID}:
-            report.review_only += 1
-        for doubt in decision.doubts:
-            report.doubts["type" if doubt.family == "type" else doubt.label_id] += 1
+        self._final[message_id] = set(desired)
+        self._doubts[message_id] = [
+            "type" if doubt.family == "type" else doubt.label_id for doubt in decision.doubts
+        ]
+        if decision.review_skipped_by and (first_time or REVIEW_LABEL_ID in remove):
+            log.info(
+                "%s laissé hors de 🤔 To Review : mail proche de %s, vu sans label.",
+                message_id,
+                decision.review_skipped_by,
+            )
+        if (add or remove) and decision.learned:
+            log.info("%s : appris — %s", message_id, " ; ".join(decision.learned))
         for label_id, action in gestures.corrections:
             report.corrections.append((message_id, label_id, action))
             log.info("Correction manuelle sur %s : %s %s", message_id, label_id, action)
+        type_ids = [t.id for t in self.config.types]
+        if any(
+            action == "added" and label_id in type_ids for label_id, action in gestures.corrections
+        ):
+            # Spec v2 : gardés sur ce mail (verrouillés), écrits dans le journal.
+            types = [t for t in type_ids if t in desired]
+            if len(types) > 2:
+                log.info(
+                    "%d types posés à la main sur %s (%s) : gardés, sans règle pour les autres"
+                    " mails.",
+                    len(types),
+                    message_id,
+                    ", ".join(types),
+                )
+            for i, a in enumerate(types):
+                for b in types[i + 1 :]:
+                    if forbidden_pair(self.config, a, b):
+                        log.info(
+                            "Paire interdite posée à la main sur %s : %s + %s (gardée).",
+                            message_id,
+                            a,
+                            b,
+                        )
         for label_id, _ in gestures.cancelled:
             report.cancelled.append((message_id, label_id))
             log.info("Geste annulé sur %s : %s (correction effacée)", message_id, label_id)
@@ -1065,7 +1748,8 @@ class Runner(Classifier):
             report.answered += 1
             log.info("✉️ To Reply retiré sur %s : Alexis a répondu", message_id)
         if add or remove:
-            report.changed += 1
+            self._changed.add(message_id)
+            self._changed_labels.setdefault(message_id, set()).update(add | remove)
             report.added.update(add)
             report.removed.update(remove)
             log.info(
@@ -1104,13 +1788,18 @@ class Runner(Classifier):
             return probabilities[label_id].get("yes")
         return None
 
-    def _question_fingerprint(self, label_id: str) -> str | None:
+    def _question_fingerprint(self, label_id: str, message_id: str | None = None) -> str | None:
         label = self.config.by_id.get(label_id)
         if label is None:
             return None
+        expected = (
+            self.fingerprints.for_sender(self.db.get_sender(message_id))
+            if message_id is not None
+            else self.fingerprints
+        )
         if label.family == "type":
-            return self.fingerprints.get(TYPE_QUESTION)
-        return self.fingerprints.get(label_id)
+            return expected.get(TYPE_QUESTION)
+        return expected.get(label_id)
 
     def rows(self, *, changed_only: bool = True) -> list[Row]:
         """Lignes du CSV (avec `keep_rows`) : les en-têtes manquants sont lus dans Gmail."""
@@ -1310,6 +1999,7 @@ def preview_sync(
                 scratch,
                 config,
                 user_addresses=user_addresses,
+                dossiers=False,  # ni Claude ni vérification pendant un aperçu
             )
             report = runner.run(runner.prepare(query, limit))
     return report

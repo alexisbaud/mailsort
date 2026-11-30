@@ -30,6 +30,10 @@ from typing import Literal
 from bs4 import BeautifulSoup, Comment, Declaration, Doctype, NavigableString, Tag
 from bs4.element import ProcessingInstruction
 
+CLEAN_VERSION = 1
+"""Version du nettoyage du texte : à incrémenter quand le texte envoyé à Jev change. Elle entre
+dans l'empreinte des questions (spec v2) : tous les mails seront redemandés à Jev."""
+
 MAX_TOKENS = 5000
 CHARS_PER_TOKEN = 4
 """Approximation prudente pour du texte européen ; le tokeniseur exact de Jev n'est pas connu."""
