@@ -76,6 +76,7 @@ Règle de conception : **healthchecks.io uniquement pour le strict nécessaire**
 - **Pourquoi un seul** : l'application ntfy de l'iPhone ne permet pas de régler le son d'un sujet à part. Deux sujets n'apporteraient donc rien : tout arrive de la même façon. Ce qui distingue les messages, c'est leur titre, leur priorité et leur étiquette (section Niveaux). Le calme vient des règles anti-bruit et des heures calmes, pas d'un sujet silencieux.
 
 - Le volume attendu est très faible (quelques messages par semaine). Vérifier tout de même les limites du serveur public à la mise en route, et les noter dans la documentation du dépôt.
+- **Envoi en IPv4 uniquement.** ntfy.sh compte ses limites (250 messages par jour, 60 requêtes en rafale) par adresse IPv4, mais par bloc /64 en IPv6. Le bloc IPv6 du VPS est partagé par d'autres serveurs OVH, dont le quota du jour était déjà épuisé (réponse 429, code 42908, constaté le 30 novembre 2026), alors que l'IPv4 du VPS répondait normalement. Les envois à ntfy (gardien, `notify`, `vps-monitor test`) passent donc toujours par l'IPv4, avec la vérification du certificat inchangée. Une réponse 429 garde le message dans la file : il est retenté au tour suivant.
 
 ## Contrôles du gardien
 
