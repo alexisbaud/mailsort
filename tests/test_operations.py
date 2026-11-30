@@ -129,7 +129,7 @@ def test_new_mails_go_first_and_pass_the_budget(db, tmp_path):
     _, report, fake = sort(service, db, config=config_with(tmp_path, reword))
     assert report.deferred == {"budget": 4}
     assert [r["state"]["subject"] for r in fake.requests] == ["Facture"]  # m5 seulement
-    assert service.names_on("m5") == {PAY, "Domains/🏦 Banking & Investments"}
+    assert service.names_on("m5") == {PAY, "03-Domains/🏦 Banking & Investments"}
     assert db.month_spend(month_key(FIXED_NOW)).jev_new > 0
 
 
@@ -174,7 +174,7 @@ def test_jev_down_leaves_mails_pending_and_the_run_succeeds(db):
     assert report.jev_failures == 2
     assert report.total == 4  # les mails déjà notés sont traités normalement
     assert db.get_message("m5").status == "pending"  # en attente, pas en erreur
-    assert "Actions/🤔 To Review" not in service.names_on("m5")
+    assert "02-Actions/🤔 To Review" not in service.names_on("m5")
 
 
 def test_jev_stops_being_called_after_repeated_failures(db):
@@ -435,7 +435,7 @@ def snapshot(path):
 def test_dry_run_shows_the_sync_without_writing_anything(monkeypatch, tmp_path):
     service, _, config = _real_setup(monkeypatch, tmp_path)
     assert runner.invoke(app, ["run", *config]).exit_code == 0
-    service.set_labels("m1", "Types/💳 Payments")  # Alexis retire Banking
+    service.set_labels("m1", "01-Types/💳 Payments")  # Alexis retire Banking
     service.messages_by_id["m2"]["labelIds"].append("TRASH")
     service.messages_by_id["m3"] = gmail_message("m3", "t1", Subject="Facture")
     service.threads_by_id["t3"] = {"messages": []}

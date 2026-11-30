@@ -63,7 +63,7 @@ Les labels Gmail s'appliquent message par message : dans la boîte, un fil affic
 
 ## Les labels
 
-20 labels en 5 familles, rangés dans Gmail sous 3 labels parents : Types, Domains et Actions (par exemple « Types/💳 Payments » ; To Reply, Deletable et To Review vont sous Actions). Les types disent ce qu'est le mail, les domaines à quelle partie de la vie il se rapporte, l'action ce qu'il faut en faire. Les types forment une seule question à choix, avec une option « None of the above » décrite ainsi : « None of the other types applies. This email is not a proof of payment or refund, not the tracking of a shipment, return or download, not a ticket or booking, not an official or contractual document, not an account or security notification, not a subscription or service notice, not a customer support exchange, not a newsletter, digest or changelog, and not a promotional or marketing message. » Les autres labels sont des questions oui/non, donc un mail peut cumuler plusieurs domaines.
+20 labels en 5 familles, rangés dans Gmail sous 3 labels parents, numérotés pour garder cet ordre : 01-Types, 02-Actions et 03-Domains (par exemple « 01-Types/💳 Payments » ; To Reply, Deletable et To Review vont sous 02-Actions). Les types disent ce qu'est le mail, les domaines à quelle partie de la vie il se rapporte, l'action ce qu'il faut en faire. Les types forment une seule question à choix, avec une option « None of the above » décrite ainsi : « None of the other types applies. This email is not a proof of payment or refund, not the tracking of a shipment, return or download, not a ticket or booking, not an official or contractual document, not an account or security notification, not a subscription or service notice, not a customer support exchange, not a newsletter, digest or changelog, and not a promotional or marketing message. » Les autres labels sont des questions oui/non, donc un mail peut cumuler plusieurs domaines.
 
 Les descriptions sont en anglais, car c'est ce que Jev lira. Elles décrivent des catégories, jamais une marque, un site ou un organisme. Chacune se termine par « Not: … », ce que le label ne doit pas contenir, pour lever les ambiguïtés vues au passage à blanc.
 
@@ -143,11 +143,11 @@ settings:
     domain: 0.70
   doubt_min: 0.50            # entre doubt_min et le seuil : doute noté, label non posé
   parents:                   # label parent Gmail de chaque famille
-    type: Types
-    domain: Domains
-    action: Actions
-    cleanup: Actions
-    system: Actions
+    type: 01-Types
+    domain: 03-Domains
+    action: 02-Actions
+    cleanup: 02-Actions
+    system: 02-Actions
   visibility:                # appliquée seulement à la création du label
     type:    {label_list: show,           message_list: show}
     domain:  {label_list: show_if_unread, message_list: show}
@@ -157,7 +157,7 @@ settings:
 
 labels:
   - id: payments             # identifiant stable, ne change jamais
-    name: "💳 Payments"        # dans Gmail : Types/💳 Payments
+    name: "💳 Payments"        # dans Gmail : 01-Types/💳 Payments
     family: type             # type | domain | action | cleanup | system
     color: "#17a765"         # appliquée seulement à la création du label
     enabled: true
@@ -174,7 +174,7 @@ labels:
 | `settings.yes_no_min`, `yes_no_min_by_family`, `doubt_min` | Seuil par défaut des questions oui/non, seuil par famille, début de la zone de doute |
 | `settings.visibility` | Visibilité par famille, appliquée seulement à la création du label |
 | `id` | Lien permanent entre le fichier, la base et le label Gmail |
-| `name` | Nom du sous-label, rangé sous le parent de sa famille (`settings.parents`) ; le changer renomme le label sans perdre les mails classés |
+| `name` | Nom du sous-label, rangé sous le parent de sa famille (`settings.parents`) ; le changer renomme le label sans perdre les mails classés. Changer un parent renomme de même tous ses labels ; l'ancien parent, vide, reste dans Gmail et se supprime à la main |
 | `family` | `type` = une option du choix de type ; `domain`, `action`, `cleanup` = une question oui/non ; `system` = posé par le code (🤔 To Review) |
 | `color` | Couleur de fond en hexadécimal, appliquée seulement à la création du label |
 | `enabled` | `false` = le label n'est plus évalué, mais reste dans Gmail |
@@ -280,7 +280,7 @@ Le programme passe d'abord par un mode test qui ne touche pas Gmail, puis rempla
 
 1. **Test à blanc.** `mailsort run --dry-run` lit les vrais mails, interroge Jev et applique les règles, sans rien modifier dans Gmail : aucun label n'est créé, posé ou retiré. Il affiche le nombre de mails par label, le nombre de mails sans aucun label, ceux dont le seul label serait 🤔 To Review, et le total trié. Avant ce bilan, il liste chaque mail qui irait dans 🤔 To Review (donc sans repère) : identifiant, date, expéditeur, objet, autres labels, ses doutes avec leurs scores (type incertain : les trois meilleurs types et les seuils ; doute : le score et le seuil du label) et les repères les plus proches (meilleur type, trois domaines ou nettoyages les mieux notés). Après le bilan, il compte les mails par doute et par absence de repère, avec le nombre de ceux qui partent en 🤔 To Review. `--no-review` masque la liste. Il écrit aussi un CSV : mail, probabilités, labels qui seraient posés, doutes et absence de repère (`review_reasons`), et `to_review` (`yes` ou `no`) qui dit si le mail part réellement en 🤔 To Review. Par défaut il traite les 200 mails les plus récents ; `--limit N`, `--all` et `--query` changent le périmètre. Au-delà de 500 mails à envoyer à Jev, il affiche le coût estimé et demande confirmation. Les réponses de Jev sont enregistrées dans la base (pas les décisions) : relancer le test après un changement de seuil ne coûte rien, et seules les questions modifiées sont reposées. Si aucun jeton Gmail n'existe encore, il ouvre le navigateur pour l'autorisation.
 2. **Mesure de qualité.** `mailsort eval` compare le résultat aux labels « 💳 Paiements » et « 📦 Réceptions », classés à la main et par filtres, ou à toute autre paire passée par `--compare "Nom du label Gmail=id"`. Il classe les mails de référence (réponses reprises si elles existent), puis affiche l'accord, le rappel, la précision et les mails où Jev n'est pas d'accord, pour ajuster descriptions et seuils. Rien n'est modifié dans Gmail. Au 25 novembre 2026, ces deux labels n'existent plus dans la boîte : il n'y a rien à comparer, et les corrections manuelles (`mailsort corrections`) prennent le relais.
-3. **Reprise des labels existants.** Un label Gmail qui porte déjà le nom complet d'un label du fichier (par exemple « Types/💳 Payments ») est repris au lieu d'être recréé. Les anciens labels « 💳 Paiements » et « 📦 Réceptions » n'existant plus, il n'y a rien d'autre à reprendre.
+3. **Reprise des labels existants.** Un label Gmail qui porte déjà le nom complet d'un label du fichier (par exemple « 01-Types/💳 Payments ») est repris au lieu d'être recréé. Les anciens labels « 💳 Paiements » et « 📦 Réceptions » n'existant plus, il n'y a rien d'autre à reprendre.
 4. **Premier passage réel.** D'abord sur un petit lot (`mailsort run -q "newer_than:7d"`), puis sur toute la boîte (`mailsort run --csv`) : le bilan donne les labels ajoutés et retirés, le CSV le détail par mail.
 5. **Bascule.** Alexis supprime les 3 filtres Gmail (Settings → See all settings → Filters and Blocked Addresses), puis le timer est activé.
 

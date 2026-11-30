@@ -333,11 +333,11 @@ def test_real_run_command(monkeypatch, tmp_path):
     service, fake, config = _real_setup(monkeypatch, tmp_path)
     result = runner.invoke(app, ["run", "--csv", *config])
     assert result.exit_code == 0, result.output
-    assert "Label créé : Types/💳 Payments" in result.output
+    assert "Label créé : 01-Types/💳 Payments" in result.output
     assert "2 mails dans le périmètre, dont 2 à envoyer à Jev" in result.output
     assert "2 mails triés · 2 nouveaux · 2 modifiés" in result.output
-    assert service.names_on("m1") == {"Types/💳 Payments", "Domains/🏦 Banking & Investments"}
-    assert service.names_on("m2") == {"Actions/🤔 To Review"}
+    assert service.names_on("m1") == {"01-Types/💳 Payments", "03-Domains/🏦 Banking & Investments"}
+    assert service.names_on("m2") == {"02-Actions/🤔 To Review"}
     (csv_file,) = tmp_path.glob("run-*.csv")
     assert "Facture" in csv_file.read_text(encoding="utf-8")
 
@@ -392,12 +392,12 @@ def test_real_run_quota_exhausted_exits_2(monkeypatch, tmp_path):
 def test_resort_all_reasks_everything_but_keeps_corrections(monkeypatch, tmp_path):
     service, fake, config = _real_setup(monkeypatch, tmp_path)
     assert runner.invoke(app, ["run", *config]).exit_code == 0
-    service.set_labels("m1", "Types/💳 Payments")  # retire 🏦 Banking à la main
+    service.set_labels("m1", "01-Types/💳 Payments")  # retire 🏦 Banking à la main
     fake.requests.clear()
     result = runner.invoke(app, ["resort", "--all", *config])
     assert result.exit_code == 0, result.output
     assert len(fake.requests) == 2
-    assert service.names_on("m1") == {"Types/💳 Payments"}
+    assert service.names_on("m1") == {"01-Types/💳 Payments"}
     assert "1 corrections manuelles" in result.output
 
 
@@ -405,7 +405,7 @@ def test_corrections_command(monkeypatch, tmp_path):
     service, _, config = _real_setup(monkeypatch, tmp_path)
     assert runner.invoke(app, ["corrections", *config]).output.startswith("Aucune")
     runner.invoke(app, ["run", *config])
-    service.set_labels("m1", "Types/💳 Payments")
+    service.set_labels("m1", "01-Types/💳 Payments")
     runner.invoke(app, ["run", *config])
     result = runner.invoke(app, ["corrections", *config])
     assert result.exit_code == 0, result.output
@@ -432,14 +432,14 @@ def test_labels_delete_command(monkeypatch, tmp_path):
     dry = runner.invoke(app, ["labels", "delete", "banking", "--config", str(trimmed)])
     assert dry.exit_code == 1
     assert "--confirm" in dry.output
-    assert "Domains/🏦 Banking & Investments" in service.user_labels.values()
+    assert "03-Domains/🏦 Banking & Investments" in service.user_labels.values()
 
     done = runner.invoke(
         app, ["labels", "delete", "banking", "--confirm", "--config", str(trimmed)]
     )
     assert done.exit_code == 0, done.output
-    assert "Domains/🏦 Banking & Investments" not in service.user_labels.values()
-    assert service.names_on("m1") == {"Types/💳 Payments"}
+    assert "03-Domains/🏦 Banking & Investments" not in service.user_labels.values()
+    assert service.names_on("m1") == {"01-Types/💳 Payments"}
     assert "m1" in service.messages_by_id  # le mail reste
 
 

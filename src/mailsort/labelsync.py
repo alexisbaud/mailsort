@@ -17,7 +17,8 @@ mails déjà classés le gardent.
   (`mailsort labels delete <id> --confirm` le supprime) ;
 - label désactivé (`enabled: false`) : gardé et renommé s'il existe, jamais créé.
 
-Les parents (`Types`, `Domains`, `Actions`) sont créés s'ils manquent.
+Les parents (`01-Types`, `02-Actions`, `03-Domains`) sont créés s'ils manquent. Changer le nom
+d'un parent dans `labels.yaml` renomme tous ses labels ; l'ancien parent, vide, reste dans Gmail.
 """
 
 from __future__ import annotations
